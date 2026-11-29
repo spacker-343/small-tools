@@ -34,7 +34,7 @@ export function findResponse(element, index) {
   let bridge; try { bridge = window.agyChatEditor || window.parent.agyChatEditor; } catch { return; }
   if (!bridge || window.__agyLiveEditorLoaded) return;
   window.__agyLiveEditorLoaded = true;
-  let active = true, rules = [], scheduled = false, frameId;
+  let active = true, rules = [], scheduled = false, frameId, lastProgress;
   // Hot migration from v1: preserve the draft and remove only its own editor nodes.
   const drafts = [];
   for (const old of document.querySelectorAll('.agy-edit-dialog')) {
@@ -45,9 +45,46 @@ export function findResponse(element, index) {
   }
   const style = document.createElement('style'); style.id = 'agy-live-editor-style';
   style.textContent = `.agy-edit-button{font:12px sans-serif;color:inherit;background:transparent;border:1px solid #7776;border-radius:6px;padding:3px 8px;cursor:pointer;align-self:flex-start;flex-shrink:0;margin:4px}.agy-edit-dialog,.agy-edited-preview{box-sizing:border-box;background:#1c1e22;color:#eee;border:1px solid #666;border-radius:10px;width:100%;min-width:0;flex:1;padding:14px}.agy-edit-dialog textarea{box-sizing:border-box;width:100%;height:300px;max-height:60vh;background:#121417;color:#eee;border:1px solid #666;border-radius:6px;padding:12px;font:14px/1.6 monospace;resize:vertical}.agy-edit-dialog button{padding:7px 12px;margin:10px 8px 0 0;cursor:pointer}.agy-edit-dialog p,.agy-edited-preview small{font:12px/1.6 sans-serif;white-space:pre-wrap}.agy-markdown{white-space:normal;overflow-wrap:anywhere;font:inherit;line-height:1.65}.agy-markdown>:first-child{margin-top:0}.agy-markdown>:last-child{margin-bottom:0}.agy-markdown p{margin:.75em 0}.agy-markdown h1,.agy-markdown h2,.agy-markdown h3,.agy-markdown h4,.agy-markdown h5,.agy-markdown h6{font-weight:650;line-height:1.35;margin:1.2em 0 .55em}.agy-markdown h1{font-size:1.65em}.agy-markdown h2{font-size:1.4em}.agy-markdown h3{font-size:1.2em}.agy-markdown ul,.agy-markdown ol{display:block;padding-left:1.7em;margin:.7em 0}.agy-markdown ul{list-style:disc}.agy-markdown ol{list-style:decimal}.agy-markdown li{display:list-item;margin:.25em 0}.agy-markdown strong{font-weight:700}.agy-markdown em{font-style:italic}.agy-markdown :not(pre)>code{font-family:Consolas,monospace;background:#ffffff12;border-radius:4px;padding:.12em .35em;white-space:break-spaces}.agy-markdown pre{white-space:pre;overflow:auto;max-width:100%;padding:12px;background:#101216;border-radius:6px;margin:.8em 0;overflow-wrap:normal}.agy-markdown pre code{white-space:pre;display:block;font:13px/1.55 Consolas,monospace}.agy-markdown blockquote{border-left:3px solid #8190a0;padding-left:1em;margin:.8em 0;color:#bbc2cc}.agy-markdown a{color:#8ab4f8;text-decoration:underline}.agy-markdown table{border-collapse:collapse;display:block;overflow:auto;margin:.8em 0}.agy-markdown th,.agy-markdown td{border:1px solid #7776;padding:6px 10px}.agy-markdown th{font-weight:650;background:#ffffff0a}.agy-markdown img{max-width:100%;height:auto}.agy-markdown hr{border:0;border-top:1px solid #7776;margin:1em 0}.agy-native-hidden{display:none!important}html[data-agy-update-locked="1"] .update-nudge,html[data-agy-update-locked="1"] .update-nudge-pill{display:none!important;pointer-events:none!important}.agy-edit-notice{position:fixed;bottom:30px;right:24px;z-index:2147483647;max-width:420px;background:#20262f;color:#eee;border:1px solid #8792a3;border-radius:8px;padding:14px;font:13px/1.6 sans-serif}`;
+  style.textContent += '.agy-history-progress{position:fixed;bottom:24px;right:24px;z-index:2147483647;max-width:420px;padding:12px 16px;border:1px solid #8792a3;border-radius:8px;background:#20262f;color:#eee;font:13px/1.6 sans-serif;pointer-events:none}';
   document.head.append(style);
   const keyOf = identity => (identity.viewCascadeId || identity.cascadeId) + '/' + identity.messageId;
-  for (const notice of document.querySelectorAll('.agy-edit-notice')) notice.remove();
+  for (const notice of document.querySelectorAll('.agy-edit-notice,.agy-history-progress')) notice.remove();
+  function renderHistoryProgress(progress) {
+    let node = document.querySelector('.agy-history-progress');
+    const route = /^\/c\/([0-9a-f-]{36})/.exec(window.location.pathname)?.[1];
+    const ids = new Set(route ? [route] : []);
+    const selector = (route ? '' : '[data-testid="conversation-view"][data-cascade-id], ') +
+      '[data-testid="subagent-tab-conversation"][data-cascade-id], [data-testid="side-question-tab-conversation"][data-cascade-id]';
+    for (const view of document.querySelectorAll(selector)) {
+      let visible = true;
+      for (let parent = view; parent; parent = parent.parentElement) {
+        const css = window.getComputedStyle(parent);
+        if (parent.hidden || parent.getAttribute('aria-hidden') === 'true' || css.display === 'none' || css.visibility === 'hidden') {
+          visible = false; break;
+        }
+      }
+      if (visible) ids.add(view.dataset.cascadeId);
+    }
+    const building = progress?.state === 'summary-building' && Number.isInteger(progress.chunk) &&
+      Number.isInteger(progress.chunks) && progress.chunk > 0 && progress.chunk <= progress.chunks;
+    if (!progress?.scope || !ids.has(progress.scope) || (!building && progress.state !== 'summary-ready')) {
+      node?.remove(); return;
+    }
+    if (!node) {
+      node = document.createElement('div'); node.className = 'agy-history-progress';
+      node.setAttribute('role', 'status'); node.setAttribute('aria-live', 'polite'); document.body.append(node);
+    }
+    let text = '已编辑的历史更新完成，正在等待回复。';
+    if (building) {
+      if (progress.phase === 'merge') text = '历史分段已处理完成，正在合并更新后的摘要。';
+      else if (progress.phase === 'retry') text = `摘要响应超时，正在自动重试：已完成 ${progress.completed}/${progress.chunks} 段，完成的分段已保留。`;
+      else if (Number.isInteger(progress.completed)) text = `正在更新已编辑的历史：已完成 ${progress.completed}/${progress.chunks} 段，完成后自动继续。`;
+      else text = `正在更新已编辑的历史：第 ${progress.chunk}/${progress.chunks} 段。首次更新可能较慢，完成后自动继续。`;
+      if (progress.cacheHits > 0) text += ` 已复用 ${progress.cacheHits} 段缓存。`;
+      if (progress.recoveries > 0 && progress.phase !== 'retry') text += ` 已自动恢复 ${progress.recoveries} 处超时或连接中断。`;
+    }
+    if (node.textContent !== text) node.textContent = text;
+  }
   function preview(bubble, identity) {
     if (bubble.querySelector(':scope > .agy-edit-dialog')) return;
     const rule = rules.find(rule => rule.key === keyOf(identity));
@@ -107,6 +144,7 @@ export function findResponse(element, index) {
     editor.append(title, info, textarea, save, cancel); bubble.append(editor); textarea.focus();
   }
   function scan() {
+    renderHistoryProgress(lastProgress);
     for (const bubble of document.querySelectorAll('[data-step-index]')) {
       const identity = findResponse(bubble, Number(bubble.dataset.stepIndex)); if (!identity) continue;
       const parent = bubble.parentElement?.closest('[data-step-index]');
@@ -141,14 +179,17 @@ export function findResponse(element, index) {
     try {
       const result = await bridge.invoke({ action: 'list' }); if (!active) return;
       setUpdateLocked(typeof result.updateLocked === 'boolean' ? result.updateLocked : true);
-      rules = result.rules || []; scan();
-    } catch { /* Saving reports connection errors inline; background refresh stays silent. */ }
+      lastProgress = result.last;
+      if (document.querySelector('.agy-edit-dialog')) renderHistoryProgress(lastProgress);
+      else { rules = result.rules || []; scan(); }
+    } catch { lastProgress = undefined; renderHistoryProgress(null); /* Saving reports connection errors inline. */ }
   }
   scan(); void refresh(); for (const draft of drafts) open(draft.bubble, draft.text);
-  const timer = setInterval(() => { if (!document.querySelector('.agy-edit-dialog')) void refresh(); }, 6000);
+  const timer = setInterval(() => { void refresh(); }, 6000);
   const dispose = () => {
     active = false; observer.disconnect(); cancelAnimationFrame(frameId); clearInterval(timer);
     document.removeEventListener('click', blockUpdateClick, true);
+    document.querySelector('.agy-history-progress')?.remove();
   };
   window.addEventListener('pagehide', dispose, { once: true });
   window.__agyLiveEditorDispose = dispose;

@@ -5,6 +5,7 @@ const { EventEmitter } = require('node:events');
 const { Readable } = require('node:stream');
 const https = require('node:https');
 const { createProxy } = require('../proxy.cjs');
+const { LOGS_FOOTER } = require('./native-context.cjs');
 const ID = '11111111-1111-4111-8111-111111111111';
 
 function fakeUpstream(t, captured) {
@@ -104,6 +105,79 @@ test('a compacted request forwards only after replacing its old summary and dire
     const sent = JSON.stringify(captured[0]);
     assert.ok(!sent.includes('STALE_SUMMARY')); assert.ok(sent.includes('**EDITED_HISTORY**'));
     assert.ok(sent.includes('DIRECT_NEW')); assert.ok(!sent.includes('DIRECT_OLD'));
+    assert.deepEqual(evidence.at(-1).evidence.map(item => item.state), ['summary-rewritten', 'rewritten']);
+  } finally { await new Promise(resolve => server.close(resolve)); }
+});
+
+test('failed recovery blocks stale input and preserves scoped diagnostic counters without raw history', async t => {
+  const captured = [], evidence = []; fakeUpstream(t, captured);
+  const server = createProxy({ upstream: 'https://example.com', getRules: () => [{ cascadeId: ID }], onEvidence: item => evidence.push(item),
+    getRulesForRequest: async () => ({ rules: [], compaction: {} }), summaryEngine: { rebuild: async () => {
+      const error = new Error('摘要重建超时，请重试');
+      error.summaryProgress = { scope: ID, checkpoint: 403, completed: 12, chunks: 13, recoveries: 1,
+        node: { kind: 'map', node: 'hash', code: 'EDIT_SUMMARY_IDLE_TIMEOUT' } };
+      throw error;
+    } } });
+  try {
+    const url = await listen(server);
+    const response = await fetch(url + '/v1internal:streamGenerateContent', { method: 'POST', body: JSON.stringify({
+      requestId: 'agent/' + ID + '/turn', request: { contents: [{ role: 'user', parts: [{ text: 'PRIVATE_HISTORY' }] }] } }) });
+    assert.equal(response.status, 409); await response.text(); assert.equal(captured.length, 0);
+    assert.equal(evidence.at(-1).scope, ID); assert.equal(evidence.at(-1).summary.completed, 12);
+    assert.ok(!JSON.stringify(evidence).includes('PRIVATE_HISTORY'));
+  } finally { await new Promise(resolve => server.close(resolve)); }
+});
+
+test('native media, artifacts, subagents and tasks survive the full summary and relay flow', async t => {
+  const captured = [], evidence = [], summaryPrompts = []; fakeUpstream(t, captured);
+  const { buildEditPlan } = require('../history.cjs');
+  const { createSummaryEngine } = require('../summary.cjs');
+  const makeRule = (messageId, original, text) => ({ key: ID + '/' + messageId, messageId, cascadeId: ID,
+    original, text, occurrence: 0, matchCount: 1 });
+  const rules = [makeRule('a', 'COVERED_OLD', 'COVERED_NEW'), makeRule('b', 'RECENT_OLD', 'RECENT_NEW')];
+  const tasks = [{ taskId: 'task-1', toolName: 'run_command', description: 'local development server', isDaemon: true }];
+  const artifacts = [{ artifactName: 'pasted', artifactAbsoluteUri: 'file:///C:/work/pasted.png', lastEdited: '2026-11-29T02:18:15.243585300Z' }];
+  const subagents = [{ spec: { typeName: 'worker', role: 'Worker' }, result: { conversationId: 'child-1', workspaceUris: ['file:///C:/work'] } }];
+  const steps = [
+    { status: 'CORTEX_STEP_STATUS_DONE', plannerResponse: { messageId: 'a', response: 'COVERED_OLD' } },
+    { status: 'CORTEX_STEP_STATUS_DONE', checkpoint: { sessionSummary: '<summary>STALE_HISTORY', includedStepIndexEnd: 1,
+      capturedUserRequests: [{ text: 'Continue the task' }, { media: [{ mimeType: 'image/png', uri: 'C:/work/pasted.png' }] }],
+      artifactSnapshots: artifacts, subagentSnapshots: subagents, totalSubagentCount: 1, runningTaskSnapshots: tasks } },
+    { status: 'CORTEX_STEP_STATUS_DONE', plannerResponse: { messageId: 'b', response: 'RECENT_OLD' } },
+  ];
+  const envelope = '<CONTEXT_SUMMARY>\nThe following is a summary of the conversation history that has been truncated to fit within the context window:\n\n' +
+    'This summary was generated at 2026-11-28T16:54:09+08:00.\n\n' +
+    '# User Requests\nThe following were the most recent user requests in chronological order:\n1. Continue the task\n2.\n  - [Attachment: image/png (C:/work/pasted.png)]\n\n' +
+    '# Previous Session Summary:\n<summary>STALE_HISTORY' +
+    '\n\n# Artifacts\nYou have the 1 following artifacts written to the artifacts directory:\n' +
+    '[ARTIFACT: pasted]\nPath: file:///C:/work/pasted.png\nLast Edited: 2026-11-29T02:18:15Z' +
+    '\n\n# Subagents (1 total)\nThe following subagents were spawned during this conversation.\n' +
+    'View the conversation log to see the full conversation with the subagent and use send_message with the conversation_id to communicate with them.\n\n' +
+    JSON.stringify(subagents[0], null, 2) +
+    '\n\n# Running Background Tasks\nThe following background tasks were running at the time this checkpoint was created.\n' +
+    'Use the manage_task tool to interact with them (e.g. to kill them or check their status).\n\n' + JSON.stringify(tasks[0], null, 2) +
+    LOGS_FOOTER + '\n</CONTEXT_SUMMARY>';
+  const body = { model: 'test-model', requestId: 'agent/' + ID + '/turn', request: { labels: { cascade_id: ID }, contents: [
+    { role: 'user', parts: [{ text: envelope }] }, { role: 'model', parts: [{ text: 'RECENT_OLD' }] },
+    { role: 'user', parts: [{ text: 'Continue' }] }] } };
+  const server = createProxy({ upstream: 'https://example.com', getRules: () => rules, onEvidence: item => evidence.push(item),
+    getRulesForRequest: async input => buildEditPlan(steps, rules, input),
+    summaryEngine: createSummaryEngine({ upstream: 'https://example.com', generateText: async (_u, _b, _h, prompt) => {
+      summaryPrompts.push(prompt); return 'Corrected conversation summary';
+    } }) });
+  try {
+    const url = await listen(server);
+    const response = await fetch(url + '/v1internal:streamGenerateContent', { method: 'POST', body: JSON.stringify(body) });
+    assert.equal(response.status, 200); await response.text();
+    assert.equal(summaryPrompts.length, 1);
+    assert.ok(summaryPrompts[0].includes('COVERED_NEW')); assert.ok(!summaryPrompts[0].includes('COVERED_OLD'));
+    const sent = JSON.stringify(captured[0]);
+    assert.ok(sent.includes('COVERED_NEW') && sent.includes('RECENT_NEW'));
+    assert.ok(!sent.includes('STALE_HISTORY') && !sent.includes('RECENT_OLD'));
+    assert.ok(sent.includes('1. Continue the task') && sent.includes('transcript_full.jsonl'));
+    assert.ok(captured[0].request.contents[0].parts[0].text.includes(JSON.stringify(tasks[0], null, 2)));
+    assert.ok(captured[0].request.contents[0].parts[0].text.includes(JSON.stringify(subagents[0], null, 2)));
+    assert.ok(captured[0].request.contents[0].parts[0].text.includes('[Attachment: image/png (C:/work/pasted.png)]'));
     assert.deepEqual(evidence.at(-1).evidence.map(item => item.state), ['summary-rewritten', 'rewritten']);
   } finally { await new Promise(resolve => server.close(resolve)); }
 });

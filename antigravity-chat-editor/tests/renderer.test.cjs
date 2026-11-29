@@ -10,6 +10,69 @@ const { flushSync } = require('react-dom');
 const { findResponse } = require('../renderer.js');
 const script = fs.readFileSync(path.join(__dirname, '../renderer.js'), 'utf8');
 
+test('shows scoped summary progress, updates it, and clears it after forwarding or a polling error', async () => {
+  const id = '11111111-1111-4111-8111-111111111111';
+  const dom = new JSDOM('<div data-testid="conversation-view" data-cascade-id="' + id + '"></div>',
+    { url: 'https://127.0.0.1/c/' + id, pretendToBeVisual: true, runScripts: 'outside-only' });
+  const w = dom.window; let tick, failed = false, last = { state: 'summary-building', scope: id, chunk: 3, chunks: 10 };
+  const originalInterval = w.setInterval.bind(w);
+  w.setInterval = (fn, ms) => { if (ms === 6000) tick = fn; return originalInterval(fn, ms); };
+  w.agyChatEditor = { invoke: async () => { if (failed) throw new Error('unavailable'); return { rules: [], last }; } };
+  const settle = () => new Promise(resolve => setTimeout(resolve, 0));
+  try {
+    w.eval(script); await settle();
+    assert.match(w.document.querySelector('[role="status"]').textContent, /3\/10/);
+    const draft = w.document.createElement('section'); draft.className = 'agy-edit-dialog';
+    const textarea = w.document.createElement('textarea'); textarea.value = 'UNSAVED_DRAFT'; draft.append(textarea); w.document.body.append(draft);
+    last = { ...last, chunk: 6 }; tick(); await settle();
+    assert.match(w.document.querySelector('.agy-history-progress').textContent, /6\/10/);
+    assert.equal(textarea.value, 'UNSAVED_DRAFT');
+    last = { ...last, phase: 'map', completed: 4, cacheHits: 3 }; tick(); await settle();
+    assert.match(w.document.querySelector('.agy-history-progress').textContent, /已完成 4\/10/);
+    assert.match(w.document.querySelector('.agy-history-progress').textContent, /复用 3 段/);
+    last = { ...last, phase: 'retry', recoveries: 1 }; tick(); await settle();
+    assert.match(w.document.querySelector('.agy-history-progress').textContent, /正在自动重试/);
+    assert.equal(textarea.value, 'UNSAVED_DRAFT');
+    last = { ...last, phase: 'merge', completed: 10 }; tick(); await settle();
+    assert.match(w.document.querySelector('.agy-history-progress').textContent, /正在合并/);
+    last = { state: 'summary-building', scope: 'another-conversation', chunk: 7, chunks: 10 }; tick(); await settle();
+    assert.equal(w.document.querySelector('.agy-history-progress'), null);
+    last = { state: 'summary-ready', scope: id }; tick(); await settle();
+    assert.match(w.document.querySelector('.agy-history-progress').textContent, /更新完成/);
+    last = { state: 'forwarded', status: 200 }; tick(); await settle();
+    assert.equal(w.document.querySelector('.agy-history-progress'), null);
+    last = { state: 'summary-building', scope: id, chunk: 2, chunks: 10 }; tick(); await settle();
+    last = { state: 'blocked' }; tick(); await settle();
+    assert.equal(w.document.querySelector('.agy-history-progress'), null);
+    assert.equal(textarea.value, 'UNSAVED_DRAFT');
+    last = { state: 'summary-building', scope: id, chunk: 2, chunks: 10 }; tick(); await settle();
+    failed = true; tick(); await settle();
+    assert.equal(w.document.querySelector('.agy-history-progress'), null);
+  } finally { w.dispatchEvent(new w.Event('pagehide')); w.close(); }
+});
+
+test('shows progress for a visible child conversation but not hidden or unrelated conversations', async () => {
+  const id = '11111111-1111-4111-8111-111111111111', child = '22222222-2222-4222-8222-222222222222';
+  const dom = new JSDOM('<main data-testid="conversation-view" data-cascade-id="' + id + '"></main>' +
+    '<aside><div data-testid="subagent-tab-conversation" data-cascade-id="' + child + '"></div></aside>',
+    { url: 'https://127.0.0.1/c/' + id, pretendToBeVisual: true, runScripts: 'outside-only' });
+  const w = dom.window; let tick, last = { state: 'summary-building', scope: child, chunk: 2, chunks: 4 };
+  const originalInterval = w.setInterval.bind(w);
+  w.setInterval = (fn, ms) => { if (ms === 6000) tick = fn; return originalInterval(fn, ms); };
+  w.agyChatEditor = { invoke: async () => ({ rules: [], last }) };
+  const settle = () => new Promise(resolve => setTimeout(resolve, 0));
+  try {
+    w.eval(script); await settle();
+    assert.match(w.document.querySelector('.agy-history-progress').textContent, /2\/4/);
+    w.document.querySelector('aside').style.display = 'none'; tick(); await settle();
+    assert.equal(w.document.querySelector('.agy-history-progress'), null);
+    w.document.querySelector('aside').style.display = ''; tick(); await settle();
+    assert.ok(w.document.querySelector('.agy-history-progress'));
+    last = { ...last, scope: 'unrelated' }; tick(); await settle();
+    assert.equal(w.document.querySelector('.agy-history-progress'), null);
+  } finally { w.dispatchEvent(new w.Event('pagehide')); w.close(); }
+});
+
 test('reads Markdown and identity from the correct React owner', () => {
   const dom = new JSDOM('<div id="root"></div>', { pretendToBeVisual: true, runScripts: 'outside-only' });
   const previousWindow = global.window, previousDocument = global.document;

@@ -99,7 +99,8 @@ function createProxy({ upstream, getRules, onEvidence, summaryCacheFile,
           if (plan.compaction) {
             const rebuilt = await summaryEngine.rebuild(plan.compaction, { body: json, headers, signal: controller.signal });
             evidence.push(...applyRebuiltSummary(json, plan.compaction, rebuilt.summary)
-              .map(item => ({ ...item, cached: rebuilt.cached })));
+              .map(item => ({ ...item, cached: rebuilt.cached, segmentCacheHits: rebuilt.cacheHits || 0,
+                recoveries: rebuilt.recoveries || 0, segments: rebuilt.segments || 0 })));
             summaryChanged = true;
           }
           // Unrelated service calls (including native background checks) have
@@ -110,7 +111,8 @@ function createProxy({ upstream, getRules, onEvidence, summaryCacheFile,
         }
       } catch (error) {
         if (outgoing.destroyed) return;
-        onEvidence({ state: 'blocked', path: incoming.url.split('?')[0], error: error.message, at: Date.now() });
+        onEvidence({ state: 'blocked', path: incoming.url.split('?')[0], error: error.message,
+          ...(error.summaryProgress ? { scope: error.summaryProgress.scope, summary: error.summaryProgress } : {}), at: Date.now() });
         outgoing.writeHead(409, { 'content-type': 'application/json' });
         outgoing.end(JSON.stringify({ error: { code: 409, message: error.message, status: 'FAILED_PRECONDITION' } })); return;
       }
