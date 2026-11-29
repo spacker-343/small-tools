@@ -7,6 +7,7 @@ const https = require('node:https');
 const { createProxy } = require('./proxy.cjs');
 const { buildEditPlan, refreshRule } = require('./history.cjs');
 const { responseId } = require('./identity.cjs');
+const { createTrajectoryReader } = require('./trajectory.cjs');
 const LOCAL = path.join(__dirname, '.local');
 const EDITS = path.join(LOCAL, 'edits.json');
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -33,11 +34,26 @@ function start(languageServer) {
     const request = https.request(languageServer.getLsBaseUrl() + '/exa.language_server_pb.LanguageServerService/' + method,
       { method: 'POST', rejectUnauthorized: false, headers: { 'content-type': 'application/json', 'connect-protocol-version': '1',
         'x-codeium-csrf-token': languageServer.getLsCsrfToken() } }, response => {
-        const chunks = []; let bytes = 0;
-        response.on('data', chunk => { bytes += chunk.length; if (bytes > 32 * 1024 * 1024) request.destroy(new Error('会话数据过大')); else chunks.push(chunk); });
-        response.on('end', () => {
+        const chunks = []; let bytes = 0, failed = false;
+        const trajectory = method === 'GetCascadeTrajectorySteps' && response.statusCode === 200 ? createTrajectoryReader() : null;
+        const fail = error => { if (!failed) { failed = true; reject(error); request.destroy(error); } };
+        response.on('error', fail);
+        response.on('aborted', () => fail(new Error('本地会话读取中断，请重试')));
+        response.on('data', chunk => {
+          if (failed) return;
           try {
-            const data = JSON.parse(Buffer.concat(chunks).toString() || '{}');
+            if (trajectory) trajectory.write(chunk);
+            else {
+              bytes += chunk.length;
+              if (bytes > 32 * 1024 * 1024) throw new Error('本地接口响应过大');
+              chunks.push(chunk);
+            }
+          } catch (error) { fail(error); }
+        });
+        response.on('end', () => {
+          if (failed) return;
+          try {
+            const data = trajectory ? trajectory.finish() : JSON.parse(Buffer.concat(chunks).toString() || '{}');
             if (response.statusCode !== 200) throw new Error(data.message || `本地接口 HTTP ${response.statusCode}`);
             resolve(data);
           } catch (error) { reject(error); }
@@ -50,7 +66,9 @@ function start(languageServer) {
     if (stopped) throw new Error('编辑器已停用');
     const handle = languageServer.getLsProcess();
     if (!handle?.pid || !languageServer.getLsPort()) throw new Error('本地会话服务尚未就绪');
-    if (relay && activatedPid === handle.pid) return;
+    // A live process can have its Cloud Code endpoint reset during startup or
+    // configuration refresh. PID equality alone does not prove relay routing.
+    // Reassert the route on each save/list refresh while sharing concurrent calls.
     if (activation) return activation;
     activation = (async () => {
       const at = handle.spawnargs.indexOf('--cloud_code_endpoint');

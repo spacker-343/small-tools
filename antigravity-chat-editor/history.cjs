@@ -1,5 +1,6 @@
 'use strict';
 const crypto = require('node:crypto');
+const { checkpointContext, summaryOccurrences } = require('./native-context.cjs');
 const { responseId } = require('./identity.cjs');
 const digest = value => crypto.createHash('sha256').update(value).digest('hex');
 function clearTextCache(part) {
@@ -9,44 +10,6 @@ function clearTextCache(part) {
 const done = step => step.status === 'CORTEX_STEP_STATUS_DONE';
 const textParts = body => [...(body.request?.contents || []), body.request?.systemInstruction]
   .filter(Boolean).flatMap(content => (content.parts || []).filter(part => typeof part.text === 'string'));
-function summaryOccurrences(text, summary, exactOnly = false) {
-  if (!summary) return [];
-  // Native compaction is an initial, dedicated context envelope. Never rewrite
-  // a later user message merely because it quotes the same summary text.
-  const envelope = /^\s*<CONTEXT_SUMMARY>[\s\S]*?<\/CONTEXT_SUMMARY>/.exec(text);
-  if (!envelope) return [];
-  let start = text.indexOf('<CONTEXT_SUMMARY>') + '<CONTEXT_SUMMARY>'.length;
-  let end = envelope[0].lastIndexOf('</CONTEXT_SUMMARY>');
-  const preamble = '\nThe following is a summary of the conversation history that has been truncated to fit within the context window:\n\n';
-  if (text.startsWith(preamble, start)) start += preamble.length;
-  const exactIndex = text.indexOf(summary, start);
-  if (text.slice(start, end).trim() === summary.trim() && exactIndex >= start && exactIndex + summary.length <= end) return [exactIndex];
-  if (exactOnly) return [];
-  const heading = '# Previous Session Summary:\n', headingAt = text.indexOf(heading, start);
-  if (headingAt >= start && headingAt < end && text.slice(start, headingAt).trim() === '') {
-    start = headingAt + heading.length;
-    const logs = text.lastIndexOf('\n\n# Conversation Logs', end);
-    if (logs >= start) end = logs;
-  }
-  // Check the complete native field first: sessionSummary itself can contain
-  // <summary> tags, including an unclosed tag when native output was truncated.
-  const field = text.slice(start, end);
-  if (field.trim() === summary.trim()) {
-    const index = text.indexOf(summary, start);
-    return index >= start && index + summary.length <= end ? [index] : [];
-  }
-  {
-    const open = text.indexOf('<summary>', start), close = text.lastIndexOf('</summary>', end);
-    if (text.slice(start, open).trim() === '' && open >= start && close > open && close < end &&
-        text.slice(close + '</summary>'.length, end).trim() === '') {
-      start = open + '<summary>'.length; end = close;
-    }
-  }
-  // Compare the complete summary field, never a substring of another checkpoint.
-  if (text.slice(start, end).trim() !== summary.trim()) return [];
-  const index = text.indexOf(summary, start);
-  return index >= start && index + summary.length <= end ? [index] : [];
-}
 function summaryParts(body) {
   const first = body.request?.contents?.[0];
   return first?.role === 'user' ? (first.parts || []).filter(part => typeof part.text === 'string') : [];
@@ -113,14 +76,20 @@ function buildEditPlan(steps, rules, body) {
     if (!done(step) || !cp?.sessionSummary) return [];
     const end = Number.isInteger(cp.includedStepIndexEnd) && cp.includedStepIndexEnd > 0 ? cp.includedStepIndexEnd : index;
     if (end < 0 || end > index) throw new Error('摘要覆盖范围不兼容，不能可靠应用历史编辑');
-    return [{ index, end, summary: cp.sessionSummary }];
+    return [{ index, end, summary: cp.sessionSummary, context: checkpointContext(cp) }];
   });
   // Match the checkpoint actually present in this request, not a newer checkpoint
   // which may have appeared while the request was being assembled.
   // Prefer a complete native field over an interpretation of its heading or
   // wrapper, even if the shorter interpretation matches a newer checkpoint.
-  const current = checkpoints.findLast(cp => parts.some(part => summaryOccurrences(part.text, cp.summary, true).length)) ||
-    checkpoints.findLast(cp => parts.some(part => summaryOccurrences(part.text, cp.summary).length));
+  let current;
+  for (const stage of ['raw', 'field', 'all']) {
+    const matches = checkpoints.filter(cp => parts.some(part => summaryOccurrences(part.text, cp.summary, stage, cp.context).length));
+    // A native section heading can itself occur in summary text. Prefer the
+    // longest complete checkpoint field over an apparent shorter prefix.
+    current = matches.sort((a, b) => b.summary.length - a.summary.length || b.index - a.index)[0];
+    if (current) break;
+  }
   if (!current) return { rules: located.map(({ rule }) => refreshRule(steps, rule)) };
   const covered = located.filter(item => item.index < current.end);
   const direct = located.filter(item => item.index >= current.end).map(({ rule }) => refreshRule(steps, rule, current.end));
@@ -129,11 +98,18 @@ function buildEditPlan(steps, rules, body) {
   const safe = checkpoints.findLast(cp => cp.index < current.index && cp.end <= earliest);
   const coveredRules = covered.map(item => item.rule);
   const records = historyRecords(steps, coveredRules, safe?.end || 0, current.end, safe?.summary);
+  // Partition by original history sizes so editing text does not shift later
+  // chunks. Only the numeric weights leave this function, never old reply text.
+  const segmentWeights = records.map(record => {
+    const response = steps[record.step]?.plannerResponse?.response;
+    const source = record.kind === 'assistant' && typeof response === 'string' ? { ...record, text: response, edited: false } : record;
+    return JSON.stringify(source).length + 1;
+  });
   const edits = coveredRules.map(rule => ({ key: rule.key, messageId: rule.messageId, text: rule.text }));
   const fingerprint = digest(JSON.stringify({ summary: current.summary, records, edits }));
   return { rules: direct, compaction: { fingerprint, checkpoint: current.index, scope: rules[0]?.cascadeId,
     historyStart: safe?.end || 0, coveredEnd: current.end,
-    originalSummary: current.summary, records, edits } };
+    originalSummary: current.summary, summaryContext: current.context, records, segmentWeights, edits } };
 }
 
 function applyRebuiltSummary(body, plan, summary) {
@@ -142,7 +118,7 @@ function applyRebuiltSummary(body, plan, summary) {
   const replacement = summary + ledger;
   let matches = 0;
   for (const part of summaryParts(body)) {
-    const positions = summaryOccurrences(part.text, plan.originalSummary);
+    const positions = summaryOccurrences(part.text, plan.originalSummary, 'all', plan.summaryContext);
     if (!positions.length) continue;
     for (const index of positions.reverse()) part.text = part.text.slice(0, index) + replacement + part.text.slice(index + plan.originalSummary.length);
     clearTextCache(part); matches++;

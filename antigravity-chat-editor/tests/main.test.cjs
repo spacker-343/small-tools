@@ -12,7 +12,7 @@ test('accepts a live /c/id chat, persists an edit, and never quits the app', asy
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-main-test-'));
   fs.writeFileSync(path.join(directory, 'renderer.js'), 'void 0;');
   const calls = [], handlers = new Map(), application = new EventEmitter();
-  let quit = false;
+  let quit = false, configuredEndpoint = 'https://example.com';
   application.quit = () => { quit = true; };
   const steps = [{ type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE', status: 'CORTEX_STEP_STATUS_DONE',
     plannerResponse: { messageId: 'bot-a', response: 'original' } }];
@@ -20,6 +20,7 @@ test('accepts a live /c/id chat, persists an edit, and never quits the app', asy
     const request = new EventEmitter(); request.setTimeout = () => request;
     request.end = body => {
       const method = url.split('/').at(-1), data = JSON.parse(body); calls.push({ method, data });
+      if (method === 'SetCloudCodeURL') configuredEndpoint = data.url;
       const response = new EventEmitter(); response.statusCode = 200;
       queueMicrotask(() => {
         callback(response);
@@ -58,6 +59,18 @@ test('accepts a live /c/id chat, persists an edit, and never quits the app', asy
     assert.equal(listedUnlocked.updateLocked, false);
     assert.equal(JSON.parse(fs.readFileSync(path.join(directory, '.local/edits.json')))[0].cascadeId, ID);
     assert.ok(calls.some(call => call.method === 'SetCloudCodeURL'));
+    const bindingsBefore = calls.filter(call => call.method === 'SetCloudCodeURL').length;
+    // Simulate native configuration resetting the route without restarting PID 42.
+    configuredEndpoint = 'https://example.com';
+    await runtime.activate();
+    assert.equal(configuredEndpoint, 'http://127.0.0.1:23456');
+    await runtime.activate();
+    const bindings = calls.filter(call => call.method === 'SetCloudCodeURL');
+    assert.equal(bindings.length, bindingsBefore + 2);
+    assert.equal(bindings.at(-1).data.url, 'http://127.0.0.1:23456');
+    const beforeConcurrent = bindings.length;
+    await Promise.all([runtime.activate(), runtime.activate()]);
+    assert.equal(calls.filter(call => call.method === 'SetCloudCodeURL').length, beforeConcurrent + 1);
     const bad = { senderFrame: { url: 'https://evil.example/c/' + ID }, sender: { mainFrame: frame } };
     await assert.rejects(handler(bad, { action: 'list' }), /禁止/);
     const reverted = await handler(event, { action: 'save', request: { index: 0, cascadeId: ID,
@@ -70,6 +83,12 @@ test('accepts a live /c/id chat, persists an edit, and never quits the app', asy
     assert.equal(native.rules[0].messageId, 'content:native-content-a');
     assert.equal(native.rules[0].text, '**edited native reply**');
     assert.equal(quit, false);
+    // The native endpoint can return >32 MiB even though the edited reply is tiny.
+    for (let index = 0; index < 34; index++) steps.push({ type: 'tool', payload: 'x'.repeat(1024 * 1024) });
+    const longSaved = await handler(event, { action: 'save', request: { index: 1, cascadeId: ID, viewCascadeId: ID,
+      messageId: 'content:native-content-a', original: 'native reply without messageId', text: '**edited in a long session**' } });
+    assert.equal(longSaved.rules[0].text, '**edited in a long session**');
+    assert.equal(JSON.parse(fs.readFileSync(path.join(directory, '.local/edits.json')))[0].text, '**edited in a long session**');
     const duplicate = id => ({ status: 'CORTEX_STEP_STATUS_DONE', plannerResponse: { messageId: id, response: 'original' } });
     const refreshed = module.exports.refreshRule([duplicate('bot-a'), duplicate('bot-b'), duplicate('bot-c')],
       { cascadeId: ID, messageId: 'bot-a', original: 'original', text: 'edited', occurrence: 0, matchCount: 2 });
