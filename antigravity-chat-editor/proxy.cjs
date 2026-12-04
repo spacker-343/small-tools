@@ -43,7 +43,7 @@ function rewriteRequest(body, rules) {
     }
     bodies.push({ parts: bodyParts, content, text: bodyParts.map(part => part.text).join('') });
   }
-  const evidence = []; let changed = false;
+  const evidence = [], replacements = []; let changed = false;
   for (const rule of active) {
     const exact = groups.get(rule.original) || [], matches = [];
     for (const body of bodies) {
@@ -58,14 +58,20 @@ function rewriteRequest(body, rules) {
       clearTextCache(part);
     }
     selected.content.parts = selected.content.parts.filter(part => Object.keys(part).length);
+    replacements.push({ rule, parts: selected.parts });
     changed = true;
     evidence.push({ key: rule.key, state: 'rewritten', originalHash: hash(rule.original), newHash: hash(rule.text) });
+  }
+  // Check the final shared objects after every edit, so overlapping edits
+  // cannot produce a successful receipt for text overwritten by another rule.
+  for (const { rule, parts } of replacements) {
+    if (parts.map(part => part.text || '').join('') !== rule.text) throw new Error('编辑结果与最终出站正文不一致，已阻止发送');
   }
   if (changed) { delete request.cachedContent; delete request.continuationToken; delete request.turnToken; }
   return { changed, evidence };
 }
 
-function createProxy({ upstream, getRules, onEvidence, summaryCacheFile,
+function createProxy({ upstream, getRules, onEvidence, summaryCacheFile, toolLogs,
   summaryEngine = createSummaryEngine({ upstream, cacheFile: summaryCacheFile, onProgress: onEvidence }),
   getRulesForRequest = async (_body, rules) => rules }) {
   const target = new URL(upstream);
@@ -82,36 +88,48 @@ function createProxy({ upstream, getRules, onEvidence, summaryCacheFile,
     incoming.on('data', chunk => { size += chunk.length; if (size > 32 * 1024 * 1024) incoming.destroy(new Error('模型请求过大')); else chunks.push(chunk); });
     incoming.on('error', () => { if (!outgoing.headersSent) outgoing.writeHead(413); outgoing.end('Request too large'); });
     incoming.on('end', async () => {
-      let body = Buffer.concat(chunks), evidence = [];
+      let body = Buffer.concat(chunks), evidence = [], scope;
       const headers = { ...incoming.headers, host: target.host };
       delete headers.connection; delete headers['transfer-encoding'];
       try {
         const kind = routeKind(incoming.url, getRules().length > 0);
-        if (kind === 'generation' && getRules().length) {
-          const encoding = headers['content-encoding']; let decoded = body;
-          if (encoding === 'gzip') decoded = zlib.gunzipSync(body, { maxOutputLength: 32 * 1024 * 1024 });
-          else if (encoding && encoding !== 'identity') throw new Error('不支持此请求压缩格式，已阻止发送');
-          const json = JSON.parse(decoded.toString('utf8'));
-          requestIdentity(json, true);
-          const prepared = await getRulesForRequest(json, getRules());
-          const plan = Array.isArray(prepared) ? { rules: prepared } : prepared;
-          let summaryChanged = false;
-          if (plan.compaction) {
-            const rebuilt = await summaryEngine.rebuild(plan.compaction, { body: json, headers, signal: controller.signal });
-            evidence.push(...applyRebuiltSummary(json, plan.compaction, rebuilt.summary)
-              .map(item => ({ ...item, cached: rebuilt.cached, segmentCacheHits: rebuilt.cacheHits || 0,
-                recoveries: rebuilt.recoveries || 0, segments: rebuilt.segments || 0 })));
-            summaryChanged = true;
+        if (kind === 'generation' && (getRules().length || toolLogs)) {
+          const encoding = headers['content-encoding']; let decoded = body, json;
+          try {
+            if (encoding === 'gzip') decoded = zlib.gunzipSync(body, { maxOutputLength: 32 * 1024 * 1024 });
+            else if (encoding && encoding !== 'identity') throw new Error('不支持此请求压缩格式，已阻止发送');
+            json = JSON.parse(decoded.toString('utf8'));
+          } catch (error) { if (getRules().length) throw error; /* A best-effort log preview must not break unrelated traffic. */ }
+          if (json !== undefined) {
+            if (getRules().length) scope = requestIdentity(json, true);
+            else { try { scope = requestIdentity(json, true); } catch { /* Unrecognized traffic stays unchanged without edit rules. */ } }
+            const prepared = getRules().length ? await getRulesForRequest(json, getRules()) : [];
+            const plan = Array.isArray(prepared) ? { rules: prepared } : prepared;
+            evidence.push(...(plan.inactive || []));
+            let summaryChanged = false;
+            if (plan.compaction) {
+              const rebuilt = await summaryEngine.rebuild(plan.compaction, { body: json, headers, signal: controller.signal });
+              evidence.push(...applyRebuiltSummary(json, plan.compaction, rebuilt.summary)
+                .map(item => ({ ...item, cached: rebuilt.cached, segmentCacheHits: rebuilt.cacheHits || 0,
+                  recoveries: rebuilt.recoveries || 0, segments: rebuilt.segments || 0 })));
+              summaryChanged = true;
+            }
+            // Unrelated service calls (including native background checks) have
+            // no matching edit rules. Forward them unchanged to the real service.
+            const result = plan.rules.length ? rewriteRequest(json, plan.rules) : { changed: false, evidence: [] };
+            evidence.push(...result.evidence);
+            const organized = toolLogs ? toolLogs.rewrite(scope, json) : { changed: false, evidence: [] };
+            evidence.push(...organized.evidence);
+            if (result.changed || summaryChanged || organized.changed) { body = Buffer.from(JSON.stringify(json)); if (encoding === 'gzip') body = zlib.gzipSync(body); }
+            if (evidence.length) evidence.push({ state: 'outbound-verified', payloadHash: hash(body),
+              replaced: result.evidence.length, summaryReplaced: summaryChanged,
+              ...(organized.changed ? { toolLogsCompacted: organized.evidence.length } : {}),
+              inactive: plan.inactive?.length || 0 });
           }
-          // Unrelated service calls (including native background checks) have
-          // no matching edit rules. Forward them unchanged to the real service.
-          const result = plan.rules.length ? rewriteRequest(json, plan.rules) : { changed: false, evidence: [] };
-          evidence.push(...result.evidence);
-          if (result.changed || summaryChanged) { body = Buffer.from(JSON.stringify(json)); if (encoding === 'gzip') body = zlib.gzipSync(body); }
         }
       } catch (error) {
         if (outgoing.destroyed) return;
-        onEvidence({ state: 'blocked', path: incoming.url.split('?')[0], error: error.message,
+        onEvidence({ state: 'blocked', scope, path: incoming.url.split('?')[0], error: error.message,
           ...(error.summaryProgress ? { scope: error.summaryProgress.scope, summary: error.summaryProgress } : {}), at: Date.now() });
         outgoing.writeHead(409, { 'content-type': 'application/json' });
         outgoing.end(JSON.stringify({ error: { code: 409, message: error.message, status: 'FAILED_PRECONDITION' } })); return;
@@ -119,13 +137,13 @@ function createProxy({ upstream, getRules, onEvidence, summaryCacheFile,
       headers['content-length'] = String(body.length);
       const forward = https.request({ hostname: target.hostname, port: target.port || 443,
         path: target.pathname.replace(/\/$/, '') + incoming.url, method: incoming.method, headers }, response => {
-        onEvidence({ state: 'forwarded', status: response.statusCode, evidence, at: Date.now() });
+        onEvidence({ state: 'forwarded', scope, status: response.statusCode, evidence, at: Date.now() });
         outgoing.writeHead(response.statusCode, response.headers); response.pipe(outgoing);
         response.on('error', () => outgoing.destroy());
       });
       forward.setTimeout(180000, () => forward.destroy(new Error('上游超时')));
       forward.on('error', error => {
-        onEvidence({ state: 'upstream-error', error: error.message, evidence, at: Date.now() });
+        onEvidence({ state: 'upstream-error', scope, error: error.message, evidence, at: Date.now() });
         if (!outgoing.headersSent) outgoing.writeHead(502);
         outgoing.end('Local model relay failed');
       });

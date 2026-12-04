@@ -15,6 +15,8 @@ test('accepts a live /c/id chat, persists an edit, and never quits the app', asy
   let quit = false, configuredEndpoint = 'https://example.com';
   application.quit = () => { quit = true; };
   const steps = [{ type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE', status: 'CORTEX_STEP_STATUS_DONE',
+    metadata: { createdAt: '2026-11-28T00:00:00Z', modelApiContentId: 'bot-a',
+      sourceTrajectoryStepInfo: { cascadeId: ID, trajectoryId: ID, stepIndex: 0 } },
     plannerResponse: { messageId: 'bot-a', response: 'original' } }];
   const fakeHTTPS = { request(url, options, callback) {
     const request = new EventEmitter(); request.setTimeout = () => request;
@@ -49,6 +51,11 @@ test('accepts a live /c/id chat, persists an edit, and never quits the app', asy
     const handler = handlers.get('agy-chat-editor:invoke');
     const frame = { url: 'https://127.0.0.1:12345/c/' + ID };
     const event = { senderFrame: frame, sender: { mainFrame: frame } };
+    const logSettings = await handler(event, { action: 'tool-log-list', cascadeId: ID });
+    assert.equal(logSettings.items.length, 0); assert.equal(logSettings.selected, 0);
+    await assert.rejects(handler(event, { action: 'tool-log-set', request: { cascadeId: ID, key: 'a'.repeat(64), enabled: true } }), /尚未预览/);
+    assert.equal((await handler(event, { action: 'tool-log-restore', cascadeId: ID })).selected, 0);
+    await assert.rejects(handler(event, { action: 'tool-log-list', cascadeId: 'invalid' }), /无效会话/);
     const result = await handler(event, { action: 'save', request: { index: 0, cascadeId: ID, viewCascadeId: ID,
       messageId: 'bot-a', original: 'original', text: 'edited' } });
     assert.equal(result.rules[0].text, 'edited'); assert.equal(quit, false);
@@ -76,12 +83,31 @@ test('accepts a live /c/id chat, persists an edit, and never quits the app', asy
     const reverted = await handler(event, { action: 'save', request: { index: 0, cascadeId: ID,
       messageId: 'bot-a', original: 'original', text: 'original' } });
     assert.equal(reverted.rules.length, 0);
-    steps.push({ status: 'CORTEX_STEP_STATUS_DONE', metadata: { modelApiContentId: 'native-content-a' },
+    await handler(event, { action: 'save', request: { index: 0, cascadeId: ID,
+      messageId: 'bot-a', original: 'original', text: 'before clearing' } });
+    steps[0].status = 'CORTEX_STEP_STATUS_CLEARED';
+    steps[0].metadata = { ...steps[0].metadata, modelApiContentId: 'bot-a' };
+    delete steps[0].plannerResponse.messageId;
+    const retained = await handler(event, { action: 'save', request: { index: 0, cascadeId: ID,
+      messageId: 'content:bot-a', original: 'original', text: 'after clearing' } });
+    assert.equal(retained.rules.length, 1); assert.equal(retained.rules[0].messageId, 'bot-a');
+    assert.equal(retained.rules[0].text, 'after clearing');
+    const restored = await handler(event, { action: 'save', request: { index: 0, cascadeId: ID,
+      messageId: 'content:bot-a', original: 'original', text: 'original' } });
+    assert.equal(restored.rules.length, 0);
+    steps.push({ status: 'CORTEX_STEP_STATUS_DONE', metadata: { modelApiContentId: 'native-content-a',
+      createdAt: '2026-11-28T00:01:00Z', sourceTrajectoryStepInfo: { cascadeId: ID, trajectoryId: ID, stepIndex: 1 } },
       plannerResponse: { response: 'native reply without messageId' } });
     const native = await handler(event, { action: 'save', request: { index: 1, cascadeId: ID, viewCascadeId: ID,
       messageId: 'content:native-content-a', original: 'native reply without messageId', text: '**edited native reply**' } });
     assert.equal(native.rules[0].messageId, 'content:native-content-a');
     assert.equal(native.rules[0].text, '**edited native reply**');
+    const source = steps[1].metadata.sourceTrajectoryStepInfo;
+    delete steps[1].metadata.sourceTrajectoryStepInfo;
+    // An existing binding is not sufficient when the live identity cannot be verified.
+    await assert.rejects(handler(event, { action: 'save', request: { index: 1, cascadeId: ID,
+      messageId: 'content:native-content-a', original: 'native reply without messageId', text: 'must not persist' } }), /原生消息来源/);
+    steps[1].metadata.sourceTrajectoryStepInfo = source;
     assert.equal(quit, false);
     // The native endpoint can return >32 MiB even though the edited reply is tiny.
     for (let index = 0; index < 34; index++) steps.push({ type: 'tool', payload: 'x'.repeat(1024 * 1024) });

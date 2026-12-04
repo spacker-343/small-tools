@@ -12,6 +12,7 @@ function fakeUpstream(t, captured) {
   t.mock.method(https, 'request', (_options, callback) => {
     const outgoing = new EventEmitter(); outgoing.setTimeout = () => outgoing;
     outgoing.end = bytes => {
+      Object.defineProperty(captured, 'rawBytes', { value: Buffer.from(bytes), configurable: true });
       captured.push(JSON.parse(bytes.toString()));
       const response = Readable.from(['{"ok":true}']); response.statusCode = 200; response.headers = { 'content-type': 'application/json' };
       callback(response);
@@ -105,7 +106,10 @@ test('a compacted request forwards only after replacing its old summary and dire
     const sent = JSON.stringify(captured[0]);
     assert.ok(!sent.includes('STALE_SUMMARY')); assert.ok(sent.includes('**EDITED_HISTORY**'));
     assert.ok(sent.includes('DIRECT_NEW')); assert.ok(!sent.includes('DIRECT_OLD'));
-    assert.deepEqual(evidence.at(-1).evidence.map(item => item.state), ['summary-rewritten', 'rewritten']);
+    assert.deepEqual(evidence.at(-1).evidence.map(item => item.state), ['summary-rewritten', 'rewritten', 'outbound-verified']);
+    const proof = evidence.at(-1).evidence.at(-1);
+    assert.equal(proof.payloadHash, require('../proxy.cjs').hash(captured.rawBytes));
+    assert.equal(proof.replaced, 1); assert.equal(proof.summaryReplaced, true);
   } finally { await new Promise(resolve => server.close(resolve)); }
 });
 
@@ -178,6 +182,34 @@ test('native media, artifacts, subagents and tasks survive the full summary and 
     assert.ok(captured[0].request.contents[0].parts[0].text.includes(JSON.stringify(tasks[0], null, 2)));
     assert.ok(captured[0].request.contents[0].parts[0].text.includes(JSON.stringify(subagents[0], null, 2)));
     assert.ok(captured[0].request.contents[0].parts[0].text.includes('[Attachment: image/png (C:/work/pasted.png)]'));
-    assert.deepEqual(evidence.at(-1).evidence.map(item => item.state), ['summary-rewritten', 'rewritten']);
+    assert.deepEqual(evidence.at(-1).evidence.map(item => item.state), ['summary-rewritten', 'rewritten', 'outbound-verified']);
+    const proof = evidence.at(-1).evidence.at(-1);
+    assert.equal(proof.payloadHash, require('../proxy.cjs').hash(captured.rawBytes));
+    assert.equal(proof.replaced, 1); assert.equal(proof.summaryReplaced, true);
+  } finally { await new Promise(resolve => server.close(resolve)); }
+});
+
+
+test('gzip outbound proof hashes the exact compressed bytes delivered to upstream', async t => {
+  const zlib = require('node:zlib'), { hash } = require('../proxy.cjs');
+  const evidence = []; let raw;
+  t.mock.method(https, 'request', (_options, callback) => {
+    const outgoing = new EventEmitter(); outgoing.setTimeout = () => outgoing;
+    outgoing.end = bytes => {
+      raw = Buffer.from(bytes);
+      const response = Readable.from(['{}']); response.statusCode = 200; response.headers = {};
+      callback(response);
+    };
+    outgoing.destroy = () => {}; return outgoing;
+  });
+  const rule = { key: ID + '/a', cascadeId: ID, original: 'OLD', text: 'NEW', occurrence: 0, matchCount: 1 };
+  const server = createProxy({ upstream: 'https://example.com', getRules: () => [rule], onEvidence: e => evidence.push(e) });
+  try {
+    const url = await listen(server);
+    const body = { requestId: 'agent/' + ID + '/turn', request: { contents: [{ role: 'model', parts: [{ text: 'OLD' }] }] } };
+    const response = await fetch(url + '/v1internal:generateContent', { method: 'POST', headers: { 'content-encoding': 'gzip' }, body: zlib.gzipSync(Buffer.from(JSON.stringify(body))) });
+    assert.equal(response.status, 200); await response.text();
+    assert.equal(evidence.at(-1).evidence.at(-1).payloadHash, hash(raw));
+    assert.equal(JSON.parse(zlib.gunzipSync(raw)).request.contents[0].parts[0].text, 'NEW');
   } finally { await new Promise(resolve => server.close(resolve)); }
 });

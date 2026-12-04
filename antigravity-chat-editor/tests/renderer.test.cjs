@@ -31,7 +31,7 @@ test('shows scoped summary progress, updates it, and clears it after forwarding 
     assert.match(w.document.querySelector('.agy-history-progress').textContent, /已完成 4\/10/);
     assert.match(w.document.querySelector('.agy-history-progress').textContent, /复用 3 段/);
     last = { ...last, phase: 'retry', recoveries: 1 }; tick(); await settle();
-    assert.match(w.document.querySelector('.agy-history-progress').textContent, /正在自动重试/);
+    assert.match(w.document.querySelector('.agy-history-progress').textContent, /正在自动恢复/);
     assert.equal(textarea.value, 'UNSAVED_DRAFT');
     last = { ...last, phase: 'merge', completed: 10 }; tick(); await settle();
     assert.match(w.document.querySelector('.agy-history-progress').textContent, /正在合并/);
@@ -86,7 +86,8 @@ test('reads Markdown and identity from the correct React owner', () => {
     const root = createRoot(document.querySelector('#root'));
     flushSync(() => root.render(React.createElement(Response, { step })));
     const bubble = document.querySelector('[data-bubble-side]');
-    assert.deepEqual(findResponse(bubble, 7), { index: 7, messageId: 'bot-a', original: '**原始**\n\n代码' });
+    assert.deepEqual(findResponse(bubble, 7), { index: 7, messageId: 'bot-a',
+      messageIds: ['bot-a', 'content:content-also-present'], original: '**原始**\n\n代码' });
     assert.equal(findResponse(bubble, 8), null);
     root.unmount();
   } finally { dom.window.close(); global.window = previousWindow; global.document = previousDocument; }
@@ -219,6 +220,23 @@ test('keeps replies without any stable native identity or still generating unedi
     assert.equal(bubble.querySelector('.agy-edit-button'), null);
     step.status = 8; step.metadata.modelApiContentId = 'native-content-a';
     assert.equal(findResponse(bubble, 3), null);
+  } finally { w.dispatchEvent(new w.Event('pagehide')); w.close(); }
+});
+
+test('cleared native replies keep the existing edit preview and draft through their retained identity', async () => {
+  const id = '11111111-1111-4111-8111-111111111111';
+  const dom = new JSDOM('<div data-step-index="3">original</div>',
+    { url: 'https://127.0.0.1/c/' + id, pretendToBeVisual: true, runScripts: 'outside-only' });
+  const w = dom.window, bubble = w.document.querySelector('div');
+  bubble.__reactFiber$test = { memoizedProps: { step: { status: 5,
+    metadata: { modelApiContentId: 'old-id', sourceTrajectoryStepInfo: { stepIndex: 3, cascadeId: id } },
+    step: { case: 'plannerResponse', value: { response: 'original' } } } } };
+  w.agyChatEditor = { invoke: async () => ({ rules: [{ key: id + '/old-id', text: '**saved edit**' }] }) };
+  try {
+    w.eval(script); await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(bubble.querySelector('.agy-markdown').textContent.trim(), 'saved edit');
+    bubble.querySelector('.agy-edit-button').click();
+    assert.equal(bubble.querySelector('textarea').value, '**saved edit**');
   } finally { w.dispatchEvent(new w.Event('pagehide')); w.close(); }
 });
 

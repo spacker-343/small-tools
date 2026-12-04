@@ -6,8 +6,11 @@ const path = require('node:path');
 const https = require('node:https');
 const { createProxy } = require('./proxy.cjs');
 const { buildEditPlan, refreshRule } = require('./history.cjs');
-const { responseId } = require('./identity.cjs');
+const { matchesResponse } = require('./identity.cjs');
+const { createHistoryArchive } = require('./history-archive.cjs');
 const { createTrajectoryReader } = require('./trajectory.cjs');
+const { createReceipts } = require('./receipts.cjs');
+const { createToolLogs } = require('./tool-logs.cjs');
 const LOCAL = path.join(__dirname, '.local');
 const EDITS = path.join(LOCAL, 'edits.json');
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -27,6 +30,9 @@ function start(languageServer) {
   if (!Array.isArray(rules)) throw new Error('编辑规则文件损坏');
   let relay, activation, activatedPid, upstream, saving = false, stopped = false;
   let last = { state: 'ready' }; const listeners = [];
+  const recordReceipt = createReceipts(LOCAL);
+  const historyArchive = createHistoryArchive(path.join(LOCAL, 'history-archive'));
+  const toolLogs = createToolLogs(path.join(LOCAL, 'tool-log-settings.json'));
   function trusted(frame) {
     try { return new URL(frame.url).origin === new URL(languageServer.getLsBaseUrl()).origin; } catch { return false; }
   }
@@ -76,17 +82,20 @@ function start(languageServer) {
       if (!original || new URL(original).protocol !== 'https:') throw new Error('无法确认原始模型服务地址');
       upstream = original;
       if (!relay) {
-        relay = createProxy({ upstream, getRules: () => rules, summaryCacheFile: path.join(LOCAL, 'summary-cache.json'),
+        relay = createProxy({ upstream, getRules: () => rules, toolLogs, summaryCacheFile: path.join(LOCAL, 'summary-cache.json'),
           getRulesForRequest: async (body, snapshot) => {
           const cascadeId = body.request?.labels?.cascade_id || /^agent\/([0-9a-f-]{36})\//i.exec(body.requestId || '')?.[1];
           const active = snapshot.filter(rule => rule.cascadeId === cascadeId);
           if (!active.length) return [];
           const currentSteps = await getSteps(cascadeId);
-          return buildEditPlan(currentSteps, active, body);
+          const applicable = historyArchive.partitionRules(cascadeId, currentSteps, active);
+          const plan = buildEditPlan(currentSteps, applicable.active, body, historyArchive.capture(cascadeId, currentSteps));
+          plan.inactive = applicable.inactive.map(rule => ({ key: rule.key, state: 'outside-current-history' }));
+          return plan;
         }, onEvidence: value => {
           if (value.state === 'forwarded' && !value.evidence?.length) return;
           last = value;
-          try { atomicJSON(path.join(LOCAL, 'last-forward.json'), value); }
+          try { atomicJSON(path.join(LOCAL, 'last-forward.json'), value); recordReceipt(value); }
           catch (error) { console.error('Unable to write local editor receipt:', error.message); }
         } });
         await new Promise((resolve, reject) => { relay.once('error', reject); relay.listen(0, '127.0.0.1', resolve); });
@@ -115,15 +124,21 @@ function start(languageServer) {
     try {
       await activate(); const steps = await getSteps(cascadeId);
       const matches = steps.map((step, index) => ({ step, index })).filter(({ step }) =>
-        responseId(step.plannerResponse, step.metadata) === input.messageId && step.plannerResponse?.response === input.original);
-      if (matches.length !== 1 || matches[0].step.status !== 'CORTEX_STEP_STATUS_DONE') throw new Error('消息已变化或尚未完成，请重新打开编辑器');
+        matchesResponse(step.plannerResponse, step.metadata, input.messageId) && step.plannerResponse?.response === input.original);
+      if (matches.length !== 1 || !['CORTEX_STEP_STATUS_DONE', 'CORTEX_STEP_STATUS_CLEARED'].includes(matches[0].step.status)) throw new Error('消息已变化或尚未完成，请重新打开编辑器');
+      historyArchive.capture(cascadeId, steps);
       const target = matches[0].index;
       const segment = steps.slice(0, target).findLastIndex(step => step.checkpoint) + 1;
       const matching = steps.map((step, index) => ({ step, index })).filter(({ step, index }) => index >= segment && step.plannerResponse?.response === input.original);
-      const key = cascadeId + '/' + input.messageId;
-      const rule = { key, cascadeId, sourceCascadeId: input.cascadeId, messageId: input.messageId, index: input.index,
+      const existing = rules.filter(item => item.cascadeId === cascadeId &&
+        matchesResponse(matches[0].step.plannerResponse, matches[0].step.metadata, item.messageId));
+      if (existing.length > 1) throw new Error('同一回复存在重复编辑规则，请先核对编辑记录');
+      const messageId = existing[0]?.messageId || input.messageId;
+      const key = cascadeId + '/' + messageId;
+      const rule = { key, cascadeId, sourceCascadeId: input.cascadeId, messageId, index: input.index,
         original: input.original, text: input.text, occurrence: matching.findIndex(item => item.index === target),
         matchCount: matching.length, savedAt: Date.now() };
+      historyArchive.bindRule(cascadeId, steps, rule);
       const next = rules.filter(item => item.key !== key); if (input.text !== input.original) next.push(rule);
       if (fs.existsSync(EDITS)) {
         const backups = path.join(LOCAL, 'backups/edits'); fs.mkdirSync(backups, { recursive: true }); fs.copyFileSync(EDITS, path.join(backups, Date.now() + '.json'));
@@ -136,6 +151,9 @@ function start(languageServer) {
   ipcMain.handle(CHANNEL, async (event, data) => {
     if (!trusted(event.senderFrame) || !trusted(event.sender.mainFrame)) throw new Error('禁止在非 Antigravity 页面调用');
     if (data?.action === 'save') return save(data.request);
+    if (data?.action === 'tool-log-list') return toolLogs.list(data.cascadeId);
+    if (data?.action === 'tool-log-set') return toolLogs.set(data.request || {});
+    if (data?.action === 'tool-log-restore') return toolLogs.restore(data.cascadeId);
     if (data?.action === 'list') { await activate(); return { ok: true, rules, last, updateLocked: isUpdateLocked() }; }
     if (data?.action === 'status') return { ok: true, state: 'live', last, updateLocked: isUpdateLocked(), active: !!relay && activatedPid === languageServer.getLsProcess()?.pid };
     throw new Error('未知编辑器操作');

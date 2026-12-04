@@ -1,5 +1,6 @@
 import { renderMarkdown } from './markdown.js';
-import { responseId } from './identity.cjs';
+import { responseId, responseIds } from './identity.cjs';
+import { installToolLogPanel } from './tool-log-panel.js';
 export { renderMarkdown } from './markdown.js';
 
 export function findResponse(element, index) {
@@ -10,11 +11,13 @@ export function findResponse(element, index) {
       seen.add(value);
       const messageId = value.step?.case === 'plannerResponse' && responseId(value.step.value, value.metadata);
       if (messageId && value.step.value?.response &&
-          value.status === 3 && value.metadata?.sourceTrajectoryStepInfo?.stepIndex === index) {
+          [3, 5].includes(value.status) && value.metadata?.sourceTrajectoryStepInfo?.stepIndex === index) {
         const source = value.metadata.sourceTrajectoryStepInfo;
         const view = element.closest('[data-testid="conversation-view"], [data-testid="subagent-tab-conversation"], [data-testid="side-question-tab-conversation"]');
         const route = /^\/c\/([0-9a-f-]{36})/.exec(element.ownerDocument.defaultView.location.pathname)?.[1];
+        const aliases = responseIds(value.step.value, value.metadata);
         return { index, messageId, original: value.step.value.response,
+          ...(aliases.length > 1 && { messageIds: aliases }),
           ...(source.cascadeId && { cascadeId: source.cascadeId }), ...(source.trajectoryId && { trajectoryId: source.trajectoryId }),
           ...((view?.dataset.cascadeId || route) && { viewCascadeId: view?.dataset.cascadeId || route }) };
       }
@@ -34,6 +37,7 @@ export function findResponse(element, index) {
   let bridge; try { bridge = window.agyChatEditor || window.parent.agyChatEditor; } catch { return; }
   if (!bridge || window.__agyLiveEditorLoaded) return;
   window.__agyLiveEditorLoaded = true;
+  const toolLogPanel = installToolLogPanel({ window, document, bridge });
   let active = true, rules = [], scheduled = false, frameId, lastProgress;
   // Hot migration from v1: preserve the draft and remove only its own editor nodes.
   const drafts = [];
@@ -48,6 +52,11 @@ export function findResponse(element, index) {
   style.textContent += '.agy-history-progress{position:fixed;bottom:24px;right:24px;z-index:2147483647;max-width:420px;padding:12px 16px;border:1px solid #8792a3;border-radius:8px;background:#20262f;color:#eee;font:13px/1.6 sans-serif;pointer-events:none}';
   document.head.append(style);
   const keyOf = identity => (identity.viewCascadeId || identity.cascadeId) + '/' + identity.messageId;
+  const ruleOf = identity => {
+    const keys = (identity.messageIds || [identity.messageId]).map(messageId => keyOf({ ...identity, messageId }));
+    const matches = rules.filter(rule => keys.includes(rule.key));
+    return matches.length === 1 ? matches[0] : undefined;
+  };
   for (const notice of document.querySelectorAll('.agy-edit-notice,.agy-history-progress')) notice.remove();
   function renderHistoryProgress(progress) {
     let node = document.querySelector('.agy-history-progress');
@@ -77,17 +86,17 @@ export function findResponse(element, index) {
     let text = '已编辑的历史更新完成，正在等待回复。';
     if (building) {
       if (progress.phase === 'merge') text = '历史分段已处理完成，正在合并更新后的摘要。';
-      else if (progress.phase === 'retry') text = `摘要响应超时，正在自动重试：已完成 ${progress.completed}/${progress.chunks} 段，完成的分段已保留。`;
+      else if (progress.phase === 'retry') text = `摘要响应暂时失败，正在自动恢复：已完成 ${progress.completed}/${progress.chunks} 段，完成的分段已保留。`;
       else if (Number.isInteger(progress.completed)) text = `正在更新已编辑的历史：已完成 ${progress.completed}/${progress.chunks} 段，完成后自动继续。`;
       else text = `正在更新已编辑的历史：第 ${progress.chunk}/${progress.chunks} 段。首次更新可能较慢，完成后自动继续。`;
       if (progress.cacheHits > 0) text += ` 已复用 ${progress.cacheHits} 段缓存。`;
-      if (progress.recoveries > 0 && progress.phase !== 'retry') text += ` 已自动恢复 ${progress.recoveries} 处超时或连接中断。`;
+      if (progress.recoveries > 0 && progress.phase !== 'retry') text += ` 已尝试自动恢复 ${progress.recoveries} 次。`;
     }
     if (node.textContent !== text) node.textContent = text;
   }
   function preview(bubble, identity) {
     if (bubble.querySelector(':scope > .agy-edit-dialog')) return;
-    const rule = rules.find(rule => rule.key === keyOf(identity));
+    const rule = ruleOf(identity);
     let node = bubble.querySelector(':scope > .agy-edited-preview');
     node?.querySelector(':scope > small')?.remove();
     if (!rule) {
@@ -116,7 +125,7 @@ export function findResponse(element, index) {
     if (bubble.querySelector(':scope > .agy-edit-dialog')) return;
     const index = Number(bubble.dataset.stepIndex), identity = findResponse(bubble, index);
     if (!identity) return;
-    const rule = rules.find(rule => rule.key === keyOf(identity));
+    const rule = ruleOf(identity);
     const editor = document.createElement('section'); editor.className = 'agy-edit-dialog'; editor.setAttribute('aria-label', '编辑 AI 回复');
     const title = document.createElement('h3'); title.textContent = '编辑 AI 回复';
     const info = document.createElement('p'); info.hidden = true;
@@ -144,6 +153,7 @@ export function findResponse(element, index) {
     editor.append(title, info, textarea, save, cancel); bubble.append(editor); textarea.focus();
   }
   function scan() {
+    toolLogPanel.scan();
     renderHistoryProgress(lastProgress);
     for (const bubble of document.querySelectorAll('[data-step-index]')) {
       const identity = findResponse(bubble, Number(bubble.dataset.stepIndex)); if (!identity) continue;
@@ -178,6 +188,7 @@ export function findResponse(element, index) {
   async function refresh() {
     try {
       const result = await bridge.invoke({ action: 'list' }); if (!active) return;
+      toolLogPanel.scan();
       setUpdateLocked(typeof result.updateLocked === 'boolean' ? result.updateLocked : true);
       lastProgress = result.last;
       if (document.querySelector('.agy-edit-dialog')) renderHistoryProgress(lastProgress);
@@ -187,6 +198,7 @@ export function findResponse(element, index) {
   scan(); void refresh(); for (const draft of drafts) open(draft.bubble, draft.text);
   const timer = setInterval(() => { void refresh(); }, 6000);
   const dispose = () => {
+    toolLogPanel.dispose();
     active = false; observer.disconnect(); cancelAnimationFrame(frameId); clearInterval(timer);
     document.removeEventListener('click', blockUpdateClick, true);
     document.querySelector('.agy-history-progress')?.remove();
