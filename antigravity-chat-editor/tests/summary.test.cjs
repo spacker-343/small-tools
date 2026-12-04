@@ -69,7 +69,7 @@ test('stream extraction ignores thinking and accepts SSE or JSON envelopes', () 
   const second = { response: { candidates: [{ finishReason: 'STOP', content: { parts: [{ text: 'summary.' }] } }] } };
   assert.equal(extractText(Buffer.from('data: ' + JSON.stringify(first) + '\n\ndata: ' + JSON.stringify(second) + '\n\ndata: [DONE]\n\n'), {}), 'Fresh summary.');
   assert.equal(extractText(Buffer.from(JSON.stringify([first, second])), {}), 'Fresh summary.');
-  assert.throws(() => extractText(Buffer.from('{"error":{"message":"failed"}}'), {}), /failed/);
+  assert.throws(() => extractText(Buffer.from('{"error":{"message":"failed"}}'), {}), { code: 'EDIT_SUMMARY_SERVICE_ERROR' });
   assert.throws(() => extractText(Buffer.from(JSON.stringify({ candidates: [{ finishReason: 'MAX_TOKENS', content: { parts: [{ text: 'incomplete' }] } }] })), {}), /未完整生成/);
   assert.throws(() => extractText(Buffer.from('data: ' + JSON.stringify(first) + '\n\n'), {}), /缺少完成标记/);
   assert.throws(() => extractText(Buffer.from(JSON.stringify(first)), {}), /缺少完成标记/);

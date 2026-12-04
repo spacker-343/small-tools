@@ -1,6 +1,6 @@
 'use strict';
 const https = require('node:https');
-const zlib = require('node:zlib');
+const { extractText, findResponseRejection } = require('./summary-response.cjs');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
@@ -27,36 +27,6 @@ function chunks(records, limit = 110000) {
   return output.length ? output : ['[]'];
 }
 
-function extractText(buffer, headers) {
-  const encoding = headers['content-encoding'];
-  if (encoding === 'gzip') buffer = zlib.gunzipSync(buffer);
-  else if (encoding === 'br') buffer = zlib.brotliDecompressSync(buffer);
-  else if (encoding === 'deflate') buffer = zlib.inflateSync(buffer);
-  const text = buffer.toString('utf8'), messages = []; let complete = false;
-  if (/^\s*[\[{]/.test(text)) {
-    const value = JSON.parse(text); messages.push(...(Array.isArray(value) ? value : [value]));
-  } else {
-    for (const event of text.split(/\r?\n\r?\n/)) {
-      const data = event.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n');
-      if (data === '[DONE]') complete = true;
-      else if (data) messages.push(JSON.parse(data));
-    }
-  }
-  let result = '';
-  for (const message of messages) {
-    if (message.error) throw new Error(message.error.message || '摘要模型返回错误');
-    const response = message.response || message;
-    if (response.error) throw new Error(response.error.message || '摘要模型返回错误');
-    const reason = response.candidates?.[0]?.finishReason;
-    if (reason && !['STOP', 'FINISH_REASON_UNSPECIFIED'].includes(reason)) throw new Error('摘要模型未完整生成：' + reason);
-    if (reason === 'STOP') complete = true;
-    for (const part of response.candidates?.[0]?.content?.parts || []) if (!part.thought && typeof part.text === 'string') result += part.text;
-  }
-  if (!result.trim()) throw new Error('摘要模型未返回可用文本');
-  if (!complete) throw new Error('摘要响应缺少完成标记，已保留完成的分段，请重试');
-  return result.trim();
-}
-
 function summaryGenerationConfig(template) {
   const generationConfig = { ...(template.request?.generationConfig || {}), temperature: 0,
     maxOutputTokens: Math.max(8192, template.request?.generationConfig?.maxOutputTokens || 0) };
@@ -71,7 +41,7 @@ function summaryGenerationConfig(template) {
 }
 
 function summaryTimeout(code, message) { const error = new Error(message); error.code = code; return error; }
-const transientSummaryError = error => ['EDIT_SUMMARY_IDLE_TIMEOUT', 'EDIT_SUMMARY_DEADLINE', 'EDIT_SUMMARY_RESPONSE_ABORTED', 'ETIMEDOUT', 'ECONNRESET'].includes(error?.code);
+const transientSummaryError = error => ['EDIT_SUMMARY_IDLE_TIMEOUT', 'EDIT_SUMMARY_DEADLINE', 'EDIT_SUMMARY_RESPONSE_ABORTED', 'EDIT_SUMMARY_INCOMPLETE', 'ETIMEDOUT', 'ECONNRESET'].includes(error?.code) || [502, 503, 504].includes(error?.statusCode);
 
 function generate(upstream, template, headers, prompt, signal) {
   const generationConfig = summaryGenerationConfig(template);
@@ -85,15 +55,23 @@ function generate(upstream, template, headers, prompt, signal) {
     'content-length': String(bytes.length), 'accept-encoding': 'identity' };
   for (const name of ['connection', 'transfer-encoding', 'content-encoding']) delete outgoingHeaders[name];
   return new Promise((resolve, reject) => {
+    let settled = false, deadline, responseHeaders = {};
+    const buffers = []; let size = 0;
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true; clearTimeout(deadline);
+      if (error) reject(findResponseRejection(Buffer.concat(buffers), responseHeaders) || error); else resolve(value);
+    };
     const request = https.request({ hostname: target.hostname, port: target.port || 443,
       path: target.pathname.replace(/\/$/, '') + '/v1internal:streamGenerateContent?alt=sse',
       method: 'POST', headers: outgoingHeaders, signal }, response => {
-      const buffers = []; let size = 0;
-      response.on('aborted', () => reject(summaryTimeout('EDIT_SUMMARY_RESPONSE_ABORTED', '摘要响应中断，请重试')));
+      responseHeaders = response.headers;
+      response.on('aborted', () => finish(summaryTimeout('EDIT_SUMMARY_RESPONSE_ABORTED', '摘要响应中断，请重试')));
       response.on('data', chunk => { size += chunk.length; if (size > 8 * 1024 * 1024) request.destroy(new Error('摘要响应过大')); else buffers.push(chunk); });
-      response.on('error', reject);
+      response.on('error', error => finish(error));
       response.on('end', () => {
         try {
+          if (response.complete === false) throw summaryTimeout('EDIT_SUMMARY_INCOMPLETE', '摘要 HTTP 响应未接收完整');
           if (response.statusCode !== 200) {
             const error = new Error('摘要重建服务 HTTP ' + response.statusCode);
             error.statusCode = response.statusCode;
@@ -103,20 +81,19 @@ function generate(upstream, template, headers, prompt, signal) {
             if (Number.isFinite(delay)) error.retryAfterMs = Math.max(0, delay);
             throw error;
           }
-          resolve(extractText(Buffer.concat(buffers), response.headers));
-        } catch (error) { reject(error); }
+          finish(null, extractText(Buffer.concat(buffers), response.headers));
+        } catch (error) { finish(error); }
       });
     });
     request.setTimeout(120000, () => request.destroy(summaryTimeout('EDIT_SUMMARY_IDLE_TIMEOUT', '摘要重建超时，请重试')));
-    const deadline = setTimeout(() => request.destroy(summaryTimeout('EDIT_SUMMARY_DEADLINE', '摘要生成超过五分钟，已保留完成的分段，请重试')), 300000);
-    request.once('close', () => clearTimeout(deadline));
-    request.once('error', () => clearTimeout(deadline));
-    request.on('error', reject); request.end(bytes);
+    deadline = setTimeout(() => request.destroy(summaryTimeout('EDIT_SUMMARY_DEADLINE', '摘要生成超过五分钟，已保留完成的分段，请重试')), 300000);
+    request.once('close', () => finish(summaryTimeout('EDIT_SUMMARY_RESPONSE_ABORTED', '摘要连接提前关闭，请重试')));
+    request.on('error', error => finish(error)); request.end(bytes);
   });
 }
 
 function createSummaryEngine({ upstream, cacheFile, generateText = generate, onProgress = () => {}, concurrency = 3, chunkLimit = 110000 }) {
-  if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 4) throw new Error('摘要并发数必须为 1–4');
+  if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 3) throw new Error('摘要并发数必须为 1–3');
   if (!Number.isInteger(chunkLimit) || chunkLimit < 64) throw new Error('摘要分段长度无效');
   let cache = {};
   try { if (cacheFile && fs.existsSync(cacheFile)) cache = JSON.parse(fs.readFileSync(cacheFile, 'utf8')); } catch { cache = {}; }
@@ -155,7 +132,7 @@ function createSummaryEngine({ upstream, cacheFile, generateText = generate, onP
           if (depth === 0 && !recovered && transientSummaryError(error)) {
             recovered = true;
             const slices = recoverySlices(text);
-            onRecovery({ kind, node: key, inputChars: text.length, split: !!slices, reason: error.code });
+            onRecovery({ kind, node: key, inputChars: text.length, split: !!slices, reason: error.code || ('HTTP_' + error.statusCode), response: error.responseDiagnostics });
             if (!slices) continue;
             const children = await Promise.all(slices.map((slice, index) => node(kind,
               'Recovery fragment ' + (index + 1) + '/' + slices.length + ' of the same chronological input.\n' + slice,
@@ -163,7 +140,7 @@ function createSummaryEngine({ upstream, cacheFile, generateText = generate, onP
             summary = children.map((child, index) => 'Chronological part ' + (index + 1) + ':\n' + child.summary).join('\n\n');
             break;
           }
-          error.summaryNode = { kind, node: key, inputChars: text.length, recoveryDepth: depth, code: error.code };
+          error.summaryNode = { kind, node: key, inputChars: text.length, recoveryDepth: depth, code: error.code, statusCode: error.statusCode, response: error.responseDiagnostics };
           throw error;
         }
       }
