@@ -1,7 +1,7 @@
 'use strict';
 const crypto = require('node:crypto');
 const { checkpointContext, summaryOccurrences } = require('./native-context.cjs');
-const { responseId } = require('./identity.cjs');
+const { responseId, matchesResponse } = require('./identity.cjs');
 const digest = value => crypto.createHash('sha256').update(value).digest('hex');
 function clearTextCache(part) {
   for (const key of ['thoughtSignature', 'thought_signature', 'id', 'cacheControl', 'cache_control',
@@ -15,17 +15,21 @@ function summaryParts(body) {
   return first?.role === 'user' ? (first.parts || []).filter(part => typeof part.text === 'string') : [];
 }
 
-function locate(steps, rule) {
-  const found = steps.map((step, index) => ({ step, index })).filter(({ step }) => done(step) &&
-    responseId(step.plannerResponse, step.metadata) === rule.messageId && step.plannerResponse?.response === rule.original);
+function locate(steps, rule, clearedRecords) {
+  const found = steps.map((step, index) => ({ step, index })).filter(({ step, index }) => {
+    if (!done(step) && step.status !== 'CORTEX_STEP_STATUS_CLEARED') return false;
+    const original = step.plannerResponse?.response ?? clearedRecords?.get(index)?.find(row => row.kind === 'assistant')?.text;
+    return matchesResponse(step.plannerResponse, step.metadata, rule.messageId) && original === rule.original;
+  });
   if (found.length !== 1) throw new Error('编辑的原始回复已变化，无法可靠应用修改；请重新保存该条编辑');
   return found[0].index;
 }
 
-function refreshRule(steps, rule, start = 0) {
-  const target = locate(steps, rule);
+function refreshRule(steps, rule, start = 0, clearedRecords) {
+  const target = locate(steps, rule, clearedRecords);
   const matching = steps.map((step, index) => ({ step, index })).filter(({ step, index }) => index >= start &&
-    done(step) && step.plannerResponse?.response === rule.original);
+    (done(step) || step.status === 'CORTEX_STEP_STATUS_CLEARED') &&
+    (step.plannerResponse?.response ?? clearedRecords?.get(index)?.find(row => row.kind === 'assistant')?.text) === rule.original);
   const occurrence = matching.findIndex(item => item.index === target);
   if (occurrence < 0) throw new Error('编辑的回复不在当前未压缩历史范围内');
   return { ...rule, occurrence, matchCount: matching.length };
@@ -38,17 +42,13 @@ function clipped(value, limit = 6000) {
   return text.slice(0, half) + '\n[tool output shortened for summary]\n' + text.slice(-half);
 }
 
-function historyRecords(steps, rules, start, end, safeSummary) {
-  const edits = new Map(rules.map(rule => [rule.messageId, rule]));
-  const records = safeSummary ? [{ kind: 'earlier-summary', text: safeSummary }] : [];
-  for (let index = start; index < end; index++) {
-    const step = steps[index];
+function stepRecords(step, index) {
+    const records = [];
     if (!step || !['CORTEX_STEP_STATUS_DONE', 'CORTEX_STEP_STATUS_ERROR', 'CORTEX_STEP_STATUS_CANCELED',
-      'CORTEX_STEP_STATUS_INTERRUPTED', 'CORTEX_STEP_STATUS_HALTED'].includes(step.status) || step.checkpoint) continue;
+      'CORTEX_STEP_STATUS_INTERRUPTED', 'CORTEX_STEP_STATUS_HALTED'].includes(step.status) || step.checkpoint) return records;
     if (step.plannerResponse) {
-      const value = step.plannerResponse, messageId = responseId(value, step.metadata), edit = edits.get(messageId);
-      const text = edit?.text ?? value.response;
-      if (text) records.push({ step: index, kind: 'assistant', messageId, edited: !!edit, text });
+      const value = step.plannerResponse, messageId = responseId(value, step.metadata);
+      if (value.response) records.push({ step: index, kind: 'assistant', messageId, edited: false, text: value.response });
       for (const call of value.toolCalls || []) records.push({ step: index, kind: 'tool-call', data: clipped(call) });
     } else if (step.userInput) {
       const value = step.userInput;
@@ -64,12 +64,31 @@ function historyRecords(steps, rules, start, end, safeSummary) {
         !['type', 'status', 'metadata', 'permissions', 'taskDetails', 'renderInfo', 'error'].includes(key)));
       records.push({ step: index, kind: 'tool-result', type: step.type, status: step.status, data: clipped(payload) });
     }
+    return records;
+}
+
+function historyRecords(steps, rules, start, end, safeSummary, clearedRecords) {
+  const edits = new Map();
+  for (const rule of rules) {
+    const index = locate(steps, rule, clearedRecords);
+    if (edits.has(index)) throw new Error('同一回复存在重复编辑规则，请重新保存该条编辑');
+    edits.set(index, rule);
+  }
+  const records = safeSummary ? [{ kind: 'earlier-summary', text: safeSummary }] : [];
+  for (let index = start; index < end; index++) {
+    const step = steps[index];
+    const rows = step?.status === 'CORTEX_STEP_STATUS_CLEARED' ? clearedRecords?.get(index) : stepRecords(step, index);
+    if (!rows) throw new Error(`原生历史第 ${index} 步已清理且缺少可核验的本地缓存，无法完整重建摘要`);
+    for (const row of rows) {
+      const edit = row.kind === 'assistant' && edits.get(index);
+      records.push(edit ? { ...row, messageId: edit.messageId, edited: true, text: edit.text } : { ...row });
+    }
   }
   return records;
 }
 
-function buildEditPlan(steps, rules, body) {
-  const located = rules.map(rule => ({ rule, index: locate(steps, rule) }));
+function buildEditPlan(steps, rules, body, clearedRecords) {
+  const located = rules.map(rule => ({ rule, index: locate(steps, rule, clearedRecords) }));
   const parts = summaryParts(body);
   const checkpoints = steps.flatMap((step, index) => {
     const cp = step.checkpoint;
@@ -90,18 +109,19 @@ function buildEditPlan(steps, rules, body) {
     current = matches.sort((a, b) => b.summary.length - a.summary.length || b.index - a.index)[0];
     if (current) break;
   }
-  if (!current) return { rules: located.map(({ rule }) => refreshRule(steps, rule)) };
+  if (!current) return { rules: located.map(({ rule }) => refreshRule(steps, rule, 0, clearedRecords)) };
   const covered = located.filter(item => item.index < current.end);
-  const direct = located.filter(item => item.index >= current.end).map(({ rule }) => refreshRule(steps, rule, current.end));
+  const direct = located.filter(item => item.index >= current.end).map(({ rule }) => refreshRule(steps, rule, current.end, clearedRecords));
   if (!covered.length) return { rules: direct };
   const earliest = Math.min(...covered.map(item => item.index));
   const safe = checkpoints.findLast(cp => cp.index < current.index && cp.end <= earliest);
   const coveredRules = covered.map(item => item.rule);
-  const records = historyRecords(steps, coveredRules, safe?.end || 0, current.end, safe?.summary);
+  const records = historyRecords(steps, coveredRules, safe?.end || 0, current.end, safe?.summary, clearedRecords);
   // Partition by original history sizes so editing text does not shift later
   // chunks. Only the numeric weights leave this function, never old reply text.
   const segmentWeights = records.map(record => {
-    const response = steps[record.step]?.plannerResponse?.response;
+    const response = steps[record.step]?.plannerResponse?.response ??
+      clearedRecords?.get(record.step)?.find(row => row.kind === 'assistant')?.text;
     const source = record.kind === 'assistant' && typeof response === 'string' ? { ...record, text: response, edited: false } : record;
     return JSON.stringify(source).length + 1;
   });
@@ -124,9 +144,10 @@ function applyRebuiltSummary(body, plan, summary) {
     clearTextCache(part); matches++;
   }
   if (!matches) throw new Error('当前请求的摘要发生变化，未发送旧摘要；请重试');
+  if (!summaryParts(body).some(part => part.text.includes(replacement))) throw new Error('最终出站摘要校验失败，已阻止发送');
   delete body.request.cachedContent; delete body.request.continuationToken; delete body.request.turnToken;
   return plan.edits.map(edit => ({ key: edit.key, state: 'summary-rewritten',
     checkpoint: plan.checkpoint, newHash: digest(edit.text), summaryHash: digest(summary) }));
 }
 
-module.exports = { buildEditPlan, refreshRule, applyRebuiltSummary, historyRecords, textParts, digest, clearTextCache };
+module.exports = { buildEditPlan, refreshRule, applyRebuiltSummary, historyRecords, stepRecords, textParts, digest, clearTextCache };
