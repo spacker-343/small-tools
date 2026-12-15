@@ -71,7 +71,7 @@ function rewriteRequest(body, rules) {
   return { changed, evidence };
 }
 
-function createProxy({ upstream, getRules, onEvidence, summaryCacheFile, toolLogs,
+function createProxy({ upstream, getRules, onEvidence, summaryCacheFile,
   summaryEngine = createSummaryEngine({ upstream, cacheFile: summaryCacheFile, onProgress: onEvidence }),
   getRulesForRequest = async (_body, rules) => rules }) {
   const target = new URL(upstream);
@@ -93,24 +93,35 @@ function createProxy({ upstream, getRules, onEvidence, summaryCacheFile, toolLog
       delete headers.connection; delete headers['transfer-encoding'];
       try {
         const kind = routeKind(incoming.url, getRules().length > 0);
-        if (kind === 'generation' && (getRules().length || toolLogs)) {
-          const encoding = headers['content-encoding']; let decoded = body, json;
-          try {
-            if (encoding === 'gzip') decoded = zlib.gunzipSync(body, { maxOutputLength: 32 * 1024 * 1024 });
-            else if (encoding && encoding !== 'identity') throw new Error('不支持此请求压缩格式，已阻止发送');
-            json = JSON.parse(decoded.toString('utf8'));
-          } catch (error) { if (getRules().length) throw error; /* A best-effort log preview must not break unrelated traffic. */ }
-          if (json !== undefined) {
-            if (getRules().length) scope = requestIdentity(json, true);
-            else { try { scope = requestIdentity(json, true); } catch { /* Unrecognized traffic stays unchanged without edit rules. */ } }
-            const prepared = getRules().length ? await getRulesForRequest(json, getRules()) : [];
-            const plan = Array.isArray(prepared) ? { rules: prepared } : prepared;
+        if (kind === 'generation' && getRules().length) {
+          const encoding = headers['content-encoding']; let decoded = body;
+          if (encoding === 'gzip') decoded = zlib.gunzipSync(body, { maxOutputLength: 32 * 1024 * 1024 });
+          else if (encoding && encoding !== 'identity') throw new Error('不支持此请求压缩格式，已阻止发送');
+          const json = JSON.parse(decoded.toString('utf8'));
+          scope = requestIdentity(json, true);
+          if (scope) {
+            // A save can finish while native history or a remote summary is pending.
+            // Re-plan against untouched input before applying any replacements.
+            const revision = rules => hash(JSON.stringify(rules.filter(rule => rule.cascadeId === scope)));
+            let plan, rebuilt;
+            for (let attempt = 0; ; attempt++) {
+              if (attempt >= 3) throw new Error('同一会话的编辑持续变化，已阻止发送旧内容，请重试');
+              const snapshot = getRules(), before = revision(snapshot);
+              const prepared = snapshot.length ? await getRulesForRequest(json, snapshot) : [];
+              if (before !== revision(getRules())) continue;
+              plan = Array.isArray(prepared) ? { rules: prepared } : prepared;
+              if (plan.compaction) {
+                rebuilt = await summaryEngine.rebuild(plan.compaction, { body: json, headers, signal: controller.signal });
+                if (before !== revision(getRules())) continue;
+              }
+              break;
+            }
             evidence.push(...(plan.inactive || []));
             let summaryChanged = false;
             if (plan.compaction) {
-              const rebuilt = await summaryEngine.rebuild(plan.compaction, { body: json, headers, signal: controller.signal });
               evidence.push(...applyRebuiltSummary(json, plan.compaction, rebuilt.summary)
                 .map(item => ({ ...item, cached: rebuilt.cached, segmentCacheHits: rebuilt.cacheHits || 0,
+                  ...(rebuilt.incremental ? { incremental: true } : {}),
                   recoveries: rebuilt.recoveries || 0, segments: rebuilt.segments || 0 })));
               summaryChanged = true;
             }
@@ -118,12 +129,9 @@ function createProxy({ upstream, getRules, onEvidence, summaryCacheFile, toolLog
             // no matching edit rules. Forward them unchanged to the real service.
             const result = plan.rules.length ? rewriteRequest(json, plan.rules) : { changed: false, evidence: [] };
             evidence.push(...result.evidence);
-            const organized = toolLogs ? toolLogs.rewrite(scope, json) : { changed: false, evidence: [] };
-            evidence.push(...organized.evidence);
-            if (result.changed || summaryChanged || organized.changed) { body = Buffer.from(JSON.stringify(json)); if (encoding === 'gzip') body = zlib.gzipSync(body); }
+            if (result.changed || summaryChanged) { body = Buffer.from(JSON.stringify(json)); if (encoding === 'gzip') body = zlib.gzipSync(body); }
             if (evidence.length) evidence.push({ state: 'outbound-verified', payloadHash: hash(body),
               replaced: result.evidence.length, summaryReplaced: summaryChanged,
-              ...(organized.changed ? { toolLogsCompacted: organized.evidence.length } : {}),
               inactive: plan.inactive?.length || 0 });
           }
         }

@@ -51,11 +51,9 @@ test('accepts a live /c/id chat, persists an edit, and never quits the app', asy
     const handler = handlers.get('agy-chat-editor:invoke');
     const frame = { url: 'https://127.0.0.1:12345/c/' + ID };
     const event = { senderFrame: frame, sender: { mainFrame: frame } };
-    const logSettings = await handler(event, { action: 'tool-log-list', cascadeId: ID });
-    assert.equal(logSettings.items.length, 0); assert.equal(logSettings.selected, 0);
-    await assert.rejects(handler(event, { action: 'tool-log-set', request: { cascadeId: ID, key: 'a'.repeat(64), enabled: true } }), /尚未预览/);
-    assert.equal((await handler(event, { action: 'tool-log-restore', cascadeId: ID })).selected, 0);
-    await assert.rejects(handler(event, { action: 'tool-log-list', cascadeId: 'invalid' }), /无效会话/);
+    for (const action of ['tool-log-list', 'tool-log-set', 'tool-log-restore']) {
+      await assert.rejects(handler(event, { action, cascadeId: ID }), /未知编辑器操作/);
+    }
     const result = await handler(event, { action: 'save', request: { index: 0, cascadeId: ID, viewCascadeId: ID,
       messageId: 'bot-a', original: 'original', text: 'edited' } });
     assert.equal(result.rules[0].text, 'edited'); assert.equal(quit, false);

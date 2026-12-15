@@ -113,6 +113,51 @@ test('a compacted request forwards only after replacing its old summary and dire
   } finally { await new Promise(resolve => server.close(resolve)); }
 });
 
+test('a save during compaction re-plans gzip input and sends only the latest edited Markdown', async t => {
+  const zlib = require('node:zlib'), captured = [];
+  fakeUpstream(t, captured);
+  const originalRequest = https.request;
+  t.mock.method(https, 'request', (...args) => {
+    const outgoing = originalRequest(...args), send = outgoing.end;
+    outgoing.end = bytes => send(zlib.gunzipSync(bytes));
+    return outgoing;
+  });
+  let rules = [{ cascadeId: ID, key: ID + '/a', messageId: 'a', text: 'OUTDATED' }], calls = 0;
+  const server = createProxy({ upstream: 'https://example.com', getRules: () => rules, onEvidence() {},
+    getRulesForRequest: async (_, snapshot) => ({ rules: [], compaction: { originalSummary: 'STALE', edits: snapshot.slice(0, 1) } }),
+    summaryEngine: { rebuild: async () => {
+      calls++;
+      if (calls === 1) rules = [{ ...rules[0], text: '**最新**\n保留换行' }];
+      else rules = [...rules, { cascadeId: 'unrelated' }];
+      return { summary: 'revision-' + calls };
+    } } });
+  try {
+    const url = await listen(server);
+    const body = { requestId: 'agent/' + ID + '/turn', request: { contents: [
+      { role: 'user', parts: [{ text: '<CONTEXT_SUMMARY>STALE</CONTEXT_SUMMARY>' }] }] } };
+    const response = await fetch(url + '/v1internal:generateContent', { method: 'POST', headers: { 'content-encoding': 'gzip' },
+      body: zlib.gzipSync(JSON.stringify(body)) });
+    assert.equal(response.status, 200); await response.text();
+    assert.equal(calls, 2); assert.equal(captured.length, 1);
+    const sent = captured[0].request.contents[0].parts[0].text;
+    assert.ok(sent.includes(rules[0].text)); assert.match(sent, /revision-2/); assert.doesNotMatch(sent, /STALE|OUTDATED|revision-1/);
+  } finally { await new Promise(resolve => server.close(resolve)); }
+});
+
+test('continuous edits during preparation fail closed without forwarding', async t => {
+  const captured = []; fakeUpstream(t, captured);
+  let revision = 0;
+  const server = createProxy({ upstream: 'https://example.com', getRules: () => [{ cascadeId: ID, text: String(revision) }],
+    getRulesForRequest: async () => { revision++; return []; }, onEvidence() {} });
+  try {
+    const url = await listen(server);
+    const response = await fetch(url + '/v1internal:generateContent', { method: 'POST',
+      body: JSON.stringify({ requestId: 'agent/' + ID + '/turn', request: {} }) });
+    assert.equal(response.status, 409); await response.text();
+    assert.equal(revision, 3); assert.equal(captured.length, 0);
+  } finally { await new Promise(resolve => server.close(resolve)); }
+});
+
 test('failed recovery blocks stale input and preserves scoped diagnostic counters without raw history', async t => {
   const captured = [], evidence = []; fakeUpstream(t, captured);
   const server = createProxy({ upstream: 'https://example.com', getRules: () => [{ cascadeId: ID }], onEvidence: item => evidence.push(item),
@@ -206,10 +251,14 @@ test('gzip outbound proof hashes the exact compressed bytes delivered to upstrea
   const server = createProxy({ upstream: 'https://example.com', getRules: () => [rule], onEvidence: e => evidence.push(e) });
   try {
     const url = await listen(server);
-    const body = { requestId: 'agent/' + ID + '/turn', request: { contents: [{ role: 'model', parts: [{ text: 'OLD' }] }] } };
+    const tool = { role: 'user', parts: [{ functionResponse: { name: 'run_command', id: 'call-1',
+      response: { stdout: 'same line\n'.repeat(800), exitCode: 1 } } }] };
+    const body = { requestId: 'agent/' + ID + '/turn', request: { contents: [{ role: 'model', parts: [{ text: 'OLD' }] }, tool] } };
     const response = await fetch(url + '/v1internal:generateContent', { method: 'POST', headers: { 'content-encoding': 'gzip' }, body: zlib.gzipSync(Buffer.from(JSON.stringify(body))) });
     assert.equal(response.status, 200); await response.text();
     assert.equal(evidence.at(-1).evidence.at(-1).payloadHash, hash(raw));
-    assert.equal(JSON.parse(zlib.gunzipSync(raw)).request.contents[0].parts[0].text, 'NEW');
+    const sent = JSON.parse(zlib.gunzipSync(raw)).request.contents;
+    assert.equal(sent[0].parts[0].text, 'NEW');
+    assert.deepEqual(sent[1], tool);
   } finally { await new Promise(resolve => server.close(resolve)); }
 });

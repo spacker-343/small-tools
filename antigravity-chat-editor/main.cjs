@@ -10,7 +10,6 @@ const { matchesResponse } = require('./identity.cjs');
 const { createHistoryArchive } = require('./history-archive.cjs');
 const { createTrajectoryReader } = require('./trajectory.cjs');
 const { createReceipts } = require('./receipts.cjs');
-const { createToolLogs } = require('./tool-logs.cjs');
 const LOCAL = path.join(__dirname, '.local');
 const EDITS = path.join(LOCAL, 'edits.json');
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -32,7 +31,6 @@ function start(languageServer) {
   let last = { state: 'ready' }; const listeners = [];
   const recordReceipt = createReceipts(LOCAL);
   const historyArchive = createHistoryArchive(path.join(LOCAL, 'history-archive'));
-  const toolLogs = createToolLogs(path.join(LOCAL, 'tool-log-settings.json'));
   function trusted(frame) {
     try { return new URL(frame.url).origin === new URL(languageServer.getLsBaseUrl()).origin; } catch { return false; }
   }
@@ -82,7 +80,7 @@ function start(languageServer) {
       if (!original || new URL(original).protocol !== 'https:') throw new Error('无法确认原始模型服务地址');
       upstream = original;
       if (!relay) {
-        relay = createProxy({ upstream, getRules: () => rules, toolLogs, summaryCacheFile: path.join(LOCAL, 'summary-cache.json'),
+        relay = createProxy({ upstream, getRules: () => rules, summaryCacheFile: path.join(LOCAL, 'summary-cache.json'),
           getRulesForRequest: async (body, snapshot) => {
           const cascadeId = body.request?.labels?.cascade_id || /^agent\/([0-9a-f-]{36})\//i.exec(body.requestId || '')?.[1];
           const active = snapshot.filter(rule => rule.cascadeId === cascadeId);
@@ -151,9 +149,6 @@ function start(languageServer) {
   ipcMain.handle(CHANNEL, async (event, data) => {
     if (!trusted(event.senderFrame) || !trusted(event.sender.mainFrame)) throw new Error('禁止在非 Antigravity 页面调用');
     if (data?.action === 'save') return save(data.request);
-    if (data?.action === 'tool-log-list') return toolLogs.list(data.cascadeId);
-    if (data?.action === 'tool-log-set') return toolLogs.set(data.request || {});
-    if (data?.action === 'tool-log-restore') return toolLogs.restore(data.cascadeId);
     if (data?.action === 'list') { await activate(); return { ok: true, rules, last, updateLocked: isUpdateLocked() }; }
     if (data?.action === 'status') return { ok: true, state: 'live', last, updateLocked: isUpdateLocked(), active: !!relay && activatedPid === languageServer.getLsProcess()?.pid };
     throw new Error('未知编辑器操作');

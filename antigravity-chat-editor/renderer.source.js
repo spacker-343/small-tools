@@ -1,6 +1,5 @@
 import { renderMarkdown } from './markdown.js';
 import { responseId, responseIds } from './identity.cjs';
-import { installToolLogPanel } from './tool-log-panel.js';
 export { renderMarkdown } from './markdown.js';
 
 export function findResponse(element, index) {
@@ -37,7 +36,6 @@ export function findResponse(element, index) {
   let bridge; try { bridge = window.agyChatEditor || window.parent.agyChatEditor; } catch { return; }
   if (!bridge || window.__agyLiveEditorLoaded) return;
   window.__agyLiveEditorLoaded = true;
-  const toolLogPanel = installToolLogPanel({ window, document, bridge });
   let active = true, rules = [], scheduled = false, frameId, lastProgress;
   // Hot migration from v1: preserve the draft and remove only its own editor nodes.
   const drafts = [];
@@ -153,7 +151,6 @@ export function findResponse(element, index) {
     editor.append(title, info, textarea, save, cancel); bubble.append(editor); textarea.focus();
   }
   function scan() {
-    toolLogPanel.scan();
     renderHistoryProgress(lastProgress);
     for (const bubble of document.querySelectorAll('[data-step-index]')) {
       const identity = findResponse(bubble, Number(bubble.dataset.stepIndex)); if (!identity) continue;
@@ -188,7 +185,6 @@ export function findResponse(element, index) {
   async function refresh() {
     try {
       const result = await bridge.invoke({ action: 'list' }); if (!active) return;
-      toolLogPanel.scan();
       setUpdateLocked(typeof result.updateLocked === 'boolean' ? result.updateLocked : true);
       lastProgress = result.last;
       if (document.querySelector('.agy-edit-dialog')) renderHistoryProgress(lastProgress);
@@ -198,7 +194,6 @@ export function findResponse(element, index) {
   scan(); void refresh(); for (const draft of drafts) open(draft.bubble, draft.text);
   const timer = setInterval(() => { void refresh(); }, 6000);
   const dispose = () => {
-    toolLogPanel.dispose();
     active = false; observer.disconnect(); cancelAnimationFrame(frameId); clearInterval(timer);
     document.removeEventListener('click', blockUpdateClick, true);
     document.querySelector('.agy-history-progress')?.remove();

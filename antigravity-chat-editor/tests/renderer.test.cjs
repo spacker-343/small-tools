@@ -63,11 +63,13 @@ test('shows progress for a visible child conversation but not hidden or unrelate
   const settle = () => new Promise(resolve => setTimeout(resolve, 0));
   try {
     w.eval(script); await settle();
+    assert.equal(w.document.querySelector('.agy-tools-toolbar, .agy-tools-overlay'), null);
     assert.match(w.document.querySelector('.agy-history-progress').textContent, /2\/4/);
     w.document.querySelector('aside').style.display = 'none'; tick(); await settle();
     assert.equal(w.document.querySelector('.agy-history-progress'), null);
     w.document.querySelector('aside').style.display = ''; tick(); await settle();
     assert.ok(w.document.querySelector('.agy-history-progress'));
+    assert.doesNotMatch(w.document.body.textContent, /整理工具日志/);
     last = { ...last, scope: 'unrelated' }; tick(); await settle();
     assert.equal(w.document.querySelector('.agy-history-progress'), null);
   } finally { w.dispatchEvent(new w.Event('pagehide')); w.close(); }
