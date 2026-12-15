@@ -135,13 +135,17 @@ test('segment caches do not cross conversation scopes and empty summaries cannot
 });
 
 test('HTTP 429 reduces concurrency and retries once after the server cooldown', async () => {
-  let calls = 0, firstAt;
+  let calls = 0, firstAt, active = 0, peak = 0;
   const engine = createSummaryEngine({ upstream: 'https://example.com', generateText: async (_u, _b, _h, _p, signal) => {
     checkAbort(signal); calls++;
     if (calls === 1) { firstAt = Date.now(); const error = new Error('rate limited'); error.statusCode = 429; error.retryAfterMs = 1000; throw error; }
-    assert.ok(Date.now() - firstAt >= 950); return 'SUMMARY';
+      assert.ok(Date.now() - firstAt >= 950);
+      active++; peak = Math.max(peak, active);
+      await pause(5, signal); active--; return 'SUMMARY';
   } });
   assert.equal((await engine.rebuild(plan(records(1)), context)).summary, 'SUMMARY'); assert.equal(calls, 2);
+  await engine.rebuild(plan(records(3), 'after-cooldown'), context);
+  assert.equal(peak, 3);
 });
 
 test('a timed out large map is split once, remains bounded and ordered, and persists the completed parent', async () => {

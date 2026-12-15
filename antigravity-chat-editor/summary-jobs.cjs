@@ -56,8 +56,14 @@ function createPool(concurrency) {
       item.signal?.removeEventListener('abort', item.cancelled);
       if (item.signal?.aborted) { item.reject(abortError()); continue; }
       active++;
+      const cooldown = notBefore;
       Promise.resolve().then(() => { checkAbort(item.signal); return item.work(); })
-        .then(item.resolve, item.reject).finally(() => { active--; scheduleDrain(); });
+        .then(value => {
+          // Only a successful request started after the latest cooldown can
+          // restore concurrency. Older in-flight work cannot clear a new 429.
+          if (cooldown && cooldown === notBefore) { limit = concurrency; notBefore = 0; }
+          item.resolve(value);
+        }, item.reject).finally(() => { active--; scheduleDrain(); });
     }
   }
   return {
