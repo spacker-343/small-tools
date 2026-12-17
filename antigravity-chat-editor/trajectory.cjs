@@ -4,7 +4,7 @@ const { TextDecoder } = require('node:util');
 // The local RPC returns the complete remaining trajectory, not a bounded page.
 // Parse one step at a time to avoid buffering and copying the entire JSON body.
 function createTrajectoryReader({ maxBytes = 256 * 1024 * 1024,
-  maxStepBytes = 32 * 1024 * 1024, maxSteps = 100000 } = {}) {
+  maxStepBytes = 32 * 1024 * 1024, maxSteps = 100000, selectStep } = {}) {
   const decoder = new TextDecoder('utf-8', { fatal: true }), steps = [];
   let bytes = 0, prefix = '', suffix = '', phase = 'prefix', afterComma = false;
   let depth = 0, quoted = false, escaped = false, fragments = [], stepBytes = 0;
@@ -51,7 +51,8 @@ function createTrajectoryReader({ maxBytes = 256 * 1024 * 1024,
       else if (char === '}' || char === ']') depth--;
       if (!quoted && depth === 0) {
         append(text.slice(fragmentStart, i + 1));
-        steps.push(JSON.parse(fragments.join('')));
+        const step = JSON.parse(fragments.join(''));
+        steps.push(selectStep ? selectStep(step) : step);
         fragments = []; stepBytes = 0; fragmentStart = -1; phase = 'separator';
       }
     }

@@ -5,6 +5,7 @@ const zlib = require('node:zlib');
 const crypto = require('node:crypto');
 const { applyRebuiltSummary, clearTextCache } = require('./history.cjs');
 const { createSummaryEngine } = require('./summary.cjs');
+const { createCheckpointRetention } = require('./compression.cjs');
 const hash = value => crypto.createHash('sha256').update(value).digest('hex');
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 function routeKind(url, hasEdits) {
@@ -71,11 +72,20 @@ function rewriteRequest(body, rules) {
   return { changed, evidence };
 }
 
-function createProxy({ upstream, getRules, onEvidence, summaryCacheFile, toolLogs,
-  summaryEngine = createSummaryEngine({ upstream, cacheFile: summaryCacheFile, onProgress: onEvidence }),
+function createProxy({ upstream, getRules, onEvidence, summaryCacheFile, summaryReceiptFile, toolLogs, loadCheckpointSteps,
+  summaryEngine = createSummaryEngine({ upstream, cacheFile: summaryCacheFile, receiptFile: summaryReceiptFile, onProgress: onEvidence }),
   getRulesForRequest = async (_body, rules) => rules }) {
   const target = new URL(upstream);
+  const prepareRetention = createCheckpointRetention(loadCheckpointSteps);
   if (target.protocol !== 'https:' || target.username || target.password) throw new Error('上游必须是正常 HTTPS 模型服务');
+  // Release the full trajectory before a potentially long summary rebuild.
+  async function preparePlan(scope, json) {
+    const snapshot = getRules();
+    const prepared = snapshot.length ? await getRulesForRequest(json, snapshot) : [];
+    const { currentSteps, ...plan } = Array.isArray(prepared) ? { rules: prepared } : prepared;
+    const retention = await prepareRetention(scope, json, currentSteps);
+    return { plan, retention };
+  }
   const server = http.createServer((incoming, outgoing) => {
     const allowed = incoming.method === 'POST' && incoming.url.startsWith('/v1internal:') ||
       incoming.method === 'GET' && /^\/v1internal\/cascadeNuxes(?:\?|$)/.test(incoming.url);
@@ -93,7 +103,7 @@ function createProxy({ upstream, getRules, onEvidence, summaryCacheFile, toolLog
       delete headers.connection; delete headers['transfer-encoding'];
       try {
         const kind = routeKind(incoming.url, getRules().length > 0);
-        if (kind === 'generation' && (getRules().length || toolLogs)) {
+        if (kind === 'generation' && (getRules().length || toolLogs || loadCheckpointSteps)) {
           const encoding = headers['content-encoding']; let decoded = body, json;
           try {
             if (encoding === 'gzip') decoded = zlib.gunzipSync(body, { maxOutputLength: 32 * 1024 * 1024 });
@@ -103,19 +113,23 @@ function createProxy({ upstream, getRules, onEvidence, summaryCacheFile, toolLog
           if (json !== undefined) {
             if (getRules().length) scope = requestIdentity(json, true);
             else { try { scope = requestIdentity(json, true); } catch { /* Unrecognized traffic stays unchanged without edit rules. */ } }
-            const prepared = getRules().length ? await getRulesForRequest(json, getRules()) : [];
-            const plan = Array.isArray(prepared) ? { rules: prepared } : prepared;
+            const { plan, retention } = await preparePlan(scope, json);
             evidence.push(...(plan.inactive || []));
+            if (controller.signal.aborted) return;
             let summaryChanged = false;
             if (plan.compaction) {
               const rebuilt = await summaryEngine.rebuild(plan.compaction, { body: json, headers, signal: controller.signal });
-              evidence.push(...applyRebuiltSummary(json, plan.compaction, rebuilt.summary)
+              const summary = retention && retention.checkpoint === plan.compaction.checkpoint
+                ? retention.enrich(rebuilt.summary) : rebuilt.summary;
+              evidence.push(...applyRebuiltSummary(json, plan.compaction, summary)
                 .map(item => ({ ...item, cached: rebuilt.cached, segmentCacheHits: rebuilt.cacheHits || 0,
+                  ...(rebuilt.sourceModel ? { summarySourceModel: rebuilt.sourceModel } : {}),
                   recoveries: rebuilt.recoveries || 0, segments: rebuilt.segments || 0 })));
               summaryChanged = true;
+            } else if (retention) {
+              retention.apply();
+              summaryChanged = true;
             }
-            // Unrelated service calls (including native background checks) have
-            // no matching edit rules. Forward them unchanged to the real service.
             const result = plan.rules.length ? rewriteRequest(json, plan.rules) : { changed: false, evidence: [] };
             evidence.push(...result.evidence);
             const organized = toolLogs ? toolLogs.rewrite(scope, json) : { changed: false, evidence: [] };
