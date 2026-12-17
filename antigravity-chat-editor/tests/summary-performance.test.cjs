@@ -51,6 +51,60 @@ test('changing one old reply reuses unchanged step buckets after a process resta
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('switching models reuses a complete 35-segment summary after restart only for the exact checkpoint history', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-model-switch-'));
+  const cacheFile = path.join(directory, 'summary-cache.json');
+  const original = plan(records(35));
+  const switched = { ...context, body: { ...context.body, model: 'gemini-4-neon-xhigh' } };
+  let calls = 0;
+  const generateText = async () => { calls++; return 'Verified summary'; };
+  try {
+    await createSummaryEngine({ upstream: 'https://example.com', cacheFile, generateText }).rebuild(original, context);
+    assert.equal(calls, 36); // 35 map segments and one merge.
+    const engine = createSummaryEngine({ upstream: 'https://example.com', cacheFile, generateText });
+    assert.deepEqual(await engine.rebuild(original, switched),
+      { summary: 'Verified summary', cached: true, sourceModel: context.body.model });
+    assert.equal(calls, 36);
+
+    const changed = records(35); changed[0].text = 'Corrected reply';
+    for (const different of [plan(changed), plan(records(35), 'another-scope'),
+      { ...original, checkpoint: original.checkpoint + 1 }]) {
+      assert.equal((await engine.rebuild(different, switched)).cached, false);
+    }
+    const cache = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+    const key = hash(original.fingerprint + '\n' + context.body.model);
+    cache[key].complete = false;
+    fs.writeFileSync(cacheFile, JSON.stringify({ [key]: cache[key] }));
+    assert.equal((await createSummaryEngine({ upstream: 'https://example.com', cacheFile, generateText })
+      .rebuild(original, switched)).cached, false);
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('an existing summary cannot be substituted across models after a recorded rejection, including after restart', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-model-rejection-'));
+  const cacheFile = path.join(directory, 'summary-cache.json'), receiptFile = path.join(directory, 'forward-history.json');
+  const original = plan(records(1));
+  const other = { ...context, body: { ...context.body, model: 'gemini-4-neon-xhigh' } };
+  const third = { ...context, body: { ...context.body, model: 'gemini-4-argon' } };
+  let calls = 0;
+  const generateText = async (_upstream, body) => {
+    calls++;
+    if (body.model === context.body.model) return 'Original summary';
+    throw Object.assign(new Error('SAFETY'), { code: 'EDIT_SUMMARY_REJECTED' });
+  };
+  const runtime = () => createSummaryEngine({ upstream: 'https://example.com', cacheFile, receiptFile, generateText });
+  try {
+    await runtime().rebuild(original, context);
+    fs.writeFileSync(receiptFile, JSON.stringify([{ state: 'blocked',
+      summary: { scope: original.scope, checkpoint: original.checkpoint, node: { code: 'EDIT_SUMMARY_REJECTED' } } }]));
+    await assert.rejects(runtime().rebuild(original, other), { code: 'EDIT_SUMMARY_REJECTED' });
+    fs.writeFileSync(receiptFile, '[]'); // Bounded diagnostics can expire before a cached summary.
+    await assert.rejects(runtime().rebuild(original, third), { code: 'EDIT_SUMMARY_REJECTED' });
+    assert.equal(calls, 3);
+    assert.equal((await runtime().rebuild(original, context)).summary, 'Original summary');
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
 test('legacy sequential partial progress is preserved and only remaining text is processed', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-legacy-cache-')), file = path.join(dir, 'summary-cache.json');
   const input = [{ step: 0, kind: 'assistant', text: 'A'.repeat(150000) }], p = plan(input), parts = chunks(input);

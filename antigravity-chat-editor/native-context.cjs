@@ -143,4 +143,4 @@ function summaryOccurrences(text, summary, stage = 'all', context = {}) {
   return nativeTailMatches(text.slice(close + '</summary>'.length, end), context) ? [position] : [];
 }
 
-module.exports = { checkpointContext, summaryOccurrences };
+module.exports = { checkpointContext, summaryOccurrences, PREAMBLE };

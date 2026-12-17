@@ -17,6 +17,7 @@ function createReceipts(directory, maxEntries = 128) {
       status: value.status, error: value.error?.slice(0, 300), summary: value.summary, recovery: value.recovery,
       checkpoint: value.checkpoint, cacheHits: value.cacheHits, recoveries: value.recoveries,
       evidence: value.evidence?.map(item => ({ key: item.key, state: item.state, cached: item.cached, checkpoint: item.checkpoint,
+        ...(item.summarySourceModel ? { summarySourceModel: item.summarySourceModel } : {}),
         payloadHash: item.payloadHash, replaced: item.replaced, summaryReplaced: item.summaryReplaced, inactive: item.inactive })) };
     entries.push(entry);
     const failures = new Map();

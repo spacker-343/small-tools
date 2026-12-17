@@ -9,6 +9,7 @@ const { buildEditPlan, refreshRule } = require('./history.cjs');
 const { matchesResponse } = require('./identity.cjs');
 const { createHistoryArchive } = require('./history-archive.cjs');
 const { createTrajectoryReader } = require('./trajectory.cjs');
+const { selectCheckpointStep } = require('./compression.cjs');
 const { createReceipts } = require('./receipts.cjs');
 const LOCAL = path.join(__dirname, '.local');
 const EDITS = path.join(LOCAL, 'edits.json');
@@ -34,12 +35,13 @@ function start(languageServer) {
   function trusted(frame) {
     try { return new URL(frame.url).origin === new URL(languageServer.getLsBaseUrl()).origin; } catch { return false; }
   }
-  const call = (method, data) => new Promise((resolve, reject) => {
+  const call = (method, data, signal) => new Promise((resolve, reject) => {
     const request = https.request(languageServer.getLsBaseUrl() + '/exa.language_server_pb.LanguageServerService/' + method,
-      { method: 'POST', rejectUnauthorized: false, headers: { 'content-type': 'application/json', 'connect-protocol-version': '1',
+      { method: 'POST', signal, rejectUnauthorized: false, headers: { 'content-type': 'application/json', 'connect-protocol-version': '1',
         'x-codeium-csrf-token': languageServer.getLsCsrfToken() } }, response => {
         const chunks = []; let bytes = 0, failed = false;
-        const trajectory = method === 'GetCascadeTrajectorySteps' && response.statusCode === 200 ? createTrajectoryReader() : null;
+        const trajectory = method === 'GetCascadeTrajectorySteps' && response.statusCode === 200
+          ? createTrajectoryReader({ selectStep: data.disableRehydration ? selectCheckpointStep : undefined }) : null;
         const fail = error => { if (!failed) { failed = true; reject(error); request.destroy(error); } };
         response.on('error', fail);
         response.on('aborted', () => fail(new Error('本地会话读取中断，请重试')));
@@ -81,6 +83,12 @@ function start(languageServer) {
       upstream = original;
       if (!relay) {
         relay = createProxy({ upstream, getRules: () => rules, summaryCacheFile: path.join(LOCAL, 'summary-cache.json'),
+          summaryReceiptFile: path.join(LOCAL, 'forward-history.json'),
+          loadCheckpointSteps: async cascadeId => {
+            const result = await call('GetCascadeTrajectorySteps',
+              { cascadeId, stepOffset: 0, disableRehydration: true }, AbortSignal.timeout(3000));
+            return result.steps;
+          },
           getRulesForRequest: async (body, snapshot) => {
           const cascadeId = body.request?.labels?.cascade_id || /^agent\/([0-9a-f-]{36})\//i.exec(body.requestId || '')?.[1];
           const active = snapshot.filter(rule => rule.cascadeId === cascadeId);
@@ -89,7 +97,7 @@ function start(languageServer) {
           const applicable = historyArchive.partitionRules(cascadeId, currentSteps, active);
           const plan = buildEditPlan(currentSteps, applicable.active, body, historyArchive.capture(cascadeId, currentSteps));
           plan.inactive = applicable.inactive.map(rule => ({ key: rule.key, state: 'outside-current-history' }));
-          return plan;
+          return { ...plan, currentSteps };
         }, onEvidence: value => {
           if (value.state === 'forwarded' && !value.evidence?.length) return;
           last = value;

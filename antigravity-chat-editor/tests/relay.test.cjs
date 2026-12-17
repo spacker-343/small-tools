@@ -158,6 +158,31 @@ test('continuous edits during preparation fail closed without forwarding', async
   } finally { await new Promise(resolve => server.close(resolve)); }
 });
 
+test('switching models sends the verified summary to the selected model without generating it again', async t => {
+  const captured = [], evidence = []; fakeUpstream(t, captured);
+  const plan = { scope: ID, fingerprint: 'same-checkpoint-history', checkpoint: 2, historyStart: 0, coveredEnd: 2,
+    originalSummary: 'STALE_SUMMARY', records: [{ step: 0, text: 'Edited reply' }],
+    edits: [{ key: ID + '/a', messageId: 'a', text: 'Edited reply' }] };
+  let summaryCalls = 0;
+  const summaryEngine = require('../summary.cjs').createSummaryEngine({ upstream: 'https://example.com',
+    generateText: async () => { summaryCalls++; return 'Verified handoff.'; } });
+  const server = createProxy({ upstream: 'https://example.com', getRules: () => plan.edits,
+    getRulesForRequest: async () => ({ rules: [], compaction: plan }), summaryEngine, onEvidence: item => evidence.push(item) });
+  try {
+    const url = await listen(server);
+    for (const model of ['old-model', 'selected-model']) {
+      const body = { model, requestId: 'agent/' + ID + '/turn', request: { contents: [
+        { role: 'user', parts: [{ text: '<CONTEXT_SUMMARY><summary>STALE_SUMMARY</summary></CONTEXT_SUMMARY>' }] }] } };
+      const response = await fetch(url + '/v1internal:generateContent', { method: 'POST', body: JSON.stringify(body) });
+      assert.equal(response.status, 200); await response.text();
+    }
+    assert.equal(summaryCalls, 1);
+    assert.equal(captured[1].model, 'selected-model');
+    assert.match(captured[1].request.contents[0].parts[0].text, /Verified handoff/);
+    assert.equal(evidence.at(-1).evidence[0].summarySourceModel, 'old-model');
+  } finally { await new Promise(resolve => server.close(resolve)); }
+});
+
 test('failed recovery blocks stale input and preserves scoped diagnostic counters without raw history', async t => {
   const captured = [], evidence = []; fakeUpstream(t, captured);
   const server = createProxy({ upstream: 'https://example.com', getRules: () => [{ cascadeId: ID }], onEvidence: item => evidence.push(item),
