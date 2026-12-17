@@ -183,6 +183,56 @@ test('switching models sends the verified summary to the selected model without 
   } finally { await new Promise(resolve => server.close(resolve)); }
 });
 
+test('a malformed segment retries then splits without repeating nine peers or forwarding partial history', async t => {
+  const captured = [], evidence = [], progress = [], prompts = [];
+  fakeUpstream(t, captured);
+  const { createSummaryEngine, extractText } = require('../summary.cjs');
+  const records = Array.from({ length: 10 }, (_, i) => ({ step: i * 32, kind: 'assistant', text: 'ITEM_' + i }));
+  records[1].text = 'EDITED_' + 'x'.repeat(106400) + '_END';
+  const plan = { scope: ID, fingerprint: 'malformed-checkpoint', checkpoint: 380, historyStart: 0, coveredEnd: 380,
+    records, edits: [{ key: ID + '/a', messageId: 'a', text: records[1].text }], originalSummary: 'STALE_SUMMARY' };
+  let persistent = true;
+  const summaryEngine = createSummaryEngine({ upstream: 'https://example.com', onProgress: item => progress.push(item),
+    generateText: async (_url, _body, _headers, prompt) => {
+      prompts.push(prompt);
+      if (prompt.startsWith('Merge')) {
+        assert.match(prompt, /MAP_0.*FIRST_HALF.*SECOND_HALF.*MAP_2/s);
+        assert.doesNotMatch(prompt, /PARTIAL/);
+        return 'VERIFIED_HANDOFF';
+      }
+      if (prompt.includes('Recovery fragment 1/2')) return 'FIRST_HALF';
+      if (prompt.includes('Recovery fragment 2/2') && !persistent) return 'SECOND_HALF';
+      const item = /ITEM_(\d+)/.exec(prompt);
+      if (item) return 'MAP_' + item[1];
+      return extractText(Buffer.from(JSON.stringify({ candidates: [{ finishReason: 'MALFORMED_FUNCTION_CALL',
+        content: { parts: [{ text: 'PARTIAL' }] } }] })));
+    } });
+  const server = createProxy({ upstream: 'https://example.com', getRules: () => plan.edits,
+    getRulesForRequest: async () => ({ rules: [], compaction: plan }), summaryEngine, onEvidence: item => evidence.push(item) });
+  try {
+    const url = await listen(server);
+    const send = () => fetch(url + '/v1internal:generateContent', { method: 'POST', body: JSON.stringify({
+      model: 'test', requestId: 'agent/' + ID + '/turn', request: { contents: [
+        { role: 'user', parts: [{ text: '<CONTEXT_SUMMARY><summary>STALE_SUMMARY</summary></CONTEXT_SUMMARY>' }] }] } }) });
+    const failed = await send();
+    assert.equal(failed.status, 409); await failed.text(); assert.equal(captured.length, 0);
+    assert.equal(evidence.at(-1).summary.node.recoveryDepth, 1);
+    assert.equal(evidence.at(-1).summary.node.code, 'EDIT_SUMMARY_MALFORMED_CALL');
+    assert.deepEqual(progress.filter(e => e.recovery).map(e => e.recovery.split), [false, true]);
+    assert.equal(prompts.filter(p => p.includes('EDITED_') && p.includes('_END')).length, 2);
+    assert.equal(prompts.filter(p => p.includes('Recovery fragment')).length, 2);
+    persistent = false;
+    const success = await send();
+    assert.equal(success.status, 200); await success.text();
+    assert.equal(prompts.filter(p => p.includes('ITEM_')).length, 9);
+    assert.equal(prompts.filter(p => p.includes('Recovery fragment 1/2')).length, 1);
+    assert.equal(captured.length, 1);
+    const sent = captured[0].request.contents[0].parts[0].text;
+    assert.ok(sent.includes(records[1].text)); assert.match(sent, /VERIFIED_HANDOFF/);
+    assert.doesNotMatch(sent, /STALE_SUMMARY|PARTIAL/);
+  } finally { await new Promise(resolve => server.close(resolve)); }
+});
+
 test('failed recovery blocks stale input and preserves scoped diagnostic counters without raw history', async t => {
   const captured = [], evidence = []; fakeUpstream(t, captured);
   const server = createProxy({ upstream: 'https://example.com', getRules: () => [{ cascadeId: ID }], onEvidence: item => evidence.push(item),

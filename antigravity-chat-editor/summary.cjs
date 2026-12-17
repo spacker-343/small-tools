@@ -1,6 +1,6 @@
 'use strict';
 const https = require('node:https');
-const { extractText, findResponseRejection } = require('./summary-response.cjs');
+const { extractText, findResponseRejection, finishCode } = require('./summary-response.cjs');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
@@ -56,17 +56,25 @@ function generate(upstream, template, headers, prompt, signal) {
     'content-length': String(bytes.length), 'accept-encoding': 'identity' };
   for (const name of ['connection', 'transfer-encoding', 'content-encoding']) delete outgoingHeaders[name];
   return new Promise((resolve, reject) => {
-    let settled = false, deadline, responseHeaders = {};
+    let settled = false, deadline, responseHeaders = {}, status;
     const buffers = []; let size = 0;
     const finish = (error, value) => {
       if (settled) return;
       settled = true; clearTimeout(deadline);
-      if (error) reject(findResponseRejection(Buffer.concat(buffers), responseHeaders) || error); else resolve(value);
+      if (!error) return resolve(value);
+      const failure = findResponseRejection(Buffer.concat(buffers), responseHeaders);
+      if (failure && failure.code !== 'EDIT_SUMMARY_MALFORMED_CALL' && failure.code !== 'EDIT_SUMMARY_SERVICE_ERROR') return reject(failure);
+      // A format event in an HTTP error body must not turn a 4xx into a retry.
+      if (error.statusCode || (status && status !== 200)) {
+        if (!error.statusCode) error = Object.assign(new Error('摘要重建服务 HTTP ' + status), { statusCode: status });
+        return reject(error);
+      }
+      reject(failure || error);
     };
     const request = https.request({ hostname: target.hostname, port: target.port || 443,
       path: target.pathname.replace(/\/$/, '') + '/v1internal:streamGenerateContent?alt=sse',
       method: 'POST', headers: outgoingHeaders, signal }, response => {
-      responseHeaders = response.headers;
+      responseHeaders = response.headers; status = response.statusCode;
       response.on('aborted', () => finish(summaryTimeout('EDIT_SUMMARY_RESPONSE_ABORTED', '摘要响应中断，请重试')));
       response.on('data', chunk => { size += chunk.length; if (size > 8 * 1024 * 1024) request.destroy(new Error('摘要响应过大')); else buffers.push(chunk); });
       response.on('error', error => finish(error));
@@ -115,7 +123,10 @@ function createSummaryEngine({ upstream, cacheFile, receiptFile, generateText = 
       if (!Array.isArray(receipts)) throw new Error('摘要转发记录格式不兼容');
       for (const receipt of receipts) {
         const summary = receipt?.summary;
-        if (receipt?.state === 'blocked' && summary?.node?.code === 'EDIT_SUMMARY_REJECTED') {
+        if (receipt?.state !== 'blocked' || summary?.node?.code !== 'EDIT_SUMMARY_REJECTED') continue;
+        // A standalone refusal code predates response diagnostics. Reclassify
+        // recorded finish events without erasing those explicit legacy blocks.
+        if (!summary.node.response || finishCode(summary.node.response.finishReason) === 'EDIT_SUMMARY_REJECTED') {
           rejectedCheckpoints.add(checkpointKey(summary));
         }
       }
@@ -156,7 +167,7 @@ function createSummaryEngine({ upstream, cacheFile, receiptFile, generateText = 
     const cached = nodes.get(key) ?? (share ? nodes.get(legacyKey()) : null);
     if (cached !== null) { checkAbort(signal); return { summary: cached, cached: true, key }; }
     return sharedTask(nodePending, key, async sharedSignal => {
-      let summary, rateLimited = false, recovered = false;
+      let summary, rateLimited = false, retriedWhole = false;
       for (;;) {
         checkAbort(sharedSignal);
         try {
@@ -167,11 +178,14 @@ function createSummaryEngine({ upstream, cacheFile, receiptFile, generateText = 
           if (error.statusCode === 429 && !rateLimited && (error.retryAfterMs ?? 1000) <= 60000) {
             rateLimited = true; pool.serial(Math.max(1000, error.retryAfterMs || 0)); continue;
           }
-          if (depth === 0 && !recovered && transientSummaryError(error)) {
-            recovered = true;
-            const slices = recoverySlices(text);
+          const malformed = error.code === 'EDIT_SUMMARY_MALFORMED_CALL';
+          const recoverable = depth === 0 && (malformed || transientSummaryError(error));
+          // A malformed output gets one whole retry, then at most one split.
+          const slices = recoverable && (!malformed || retriedWhole)
+            ? recoverySlices(text, { allowShort: malformed }) : null;
+          if (recoverable && (!retriedWhole || slices)) {
             onRecovery({ kind, node: key, inputChars: text.length, split: !!slices, reason: error.code || ('HTTP_' + error.statusCode), response: error.responseDiagnostics });
-            if (!slices) continue;
+            if (!slices) { retriedWhole = true; continue; }
             const children = await Promise.all(slices.map((slice, index) => node(kind,
               'Recovery fragment ' + (index + 1) + '/' + slices.length + ' of the same chronological input.\n' + slice,
               plan, body, headers, sharedSignal, onRecovery, depth + 1)));

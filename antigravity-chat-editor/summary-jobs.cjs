@@ -91,12 +91,14 @@ function splitText(text, limit) {
   return parts;
 }
 
-function recoverySlices(text) {
-  if (text.length < 8192) return null;
+function recoverySlices(text, { allowShort = false } = {}) {
+  if (text.length < (allowShort ? 2 : 8192)) return null;
   const middle = Math.floor(text.length / 2);
   const before = text.lastIndexOf('\n', middle), after = text.indexOf('\n', middle);
   let end = before >= text.length / 3 ? before + 1 : after >= 0 && after < text.length * 2 / 3 ? after + 1 : middle;
-  if (/[\uD800-\uDBFF]/.test(text[end - 1]) && /[\uDC00-\uDFFF]/.test(text[end])) end--;
+  if (end >= text.length) end = middle;
+  if (/[\uD800-\uDBFF]/.test(text[end - 1]) && /[\uDC00-\uDFFF]/.test(text[end])) end = end === 1 ? 2 : end - 1;
+  if (end >= text.length) return null;
   return [text.slice(0, end), text.slice(end)];
 }
 

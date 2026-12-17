@@ -80,6 +80,30 @@ test('switching models reuses a complete 35-segment summary after restart only f
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 });
 
+test('legacy format and truncation receipts do not disable sharing, but an explicit rejection still does', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-model-legacy-format-'));
+  const cacheFile = path.join(directory, 'summary-cache.json'), receiptFile = path.join(directory, 'forward-history.json');
+  const original = plan(records(1));
+  const other = { body: { model: 'other' } };
+  const receipt = finishReason => ({ state: 'blocked', summary: { scope: original.scope, checkpoint: original.checkpoint,
+    node: { code: 'EDIT_SUMMARY_REJECTED', response: { finishReason } } } });
+  let calls = 0;
+  const runtime = () => createSummaryEngine({ upstream: 'https://example.com', cacheFile, receiptFile,
+    generateText: async () => 'Summary ' + (++calls) });
+  try {
+    fs.writeFileSync(receiptFile, JSON.stringify(['MALFORMED_FUNCTION_CALL', 'MAX_TOKENS', 'CONTINUATION',
+      'OTHER', 'UNRECOGNIZED_REASON', undefined].map(receipt)));
+    await runtime().rebuild(original, context);
+    assert.equal((await runtime().rebuild(original, other)).cached, true);
+    assert.equal(calls, 1);
+    fs.writeFileSync(receiptFile, JSON.stringify([receipt('SAFETY'), receipt('MALFORMED_FUNCTION_CALL')]));
+    assert.equal((await runtime().rebuild(original, other)).cached, false);
+    assert.equal(calls, 2);
+    fs.writeFileSync(receiptFile, JSON.stringify([receipt('MALFORMED_FUNCTION_CALL')]));
+    assert.equal((await runtime().rebuild(original, { body: { model: 'third' } })).cached, false);
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
 test('an existing summary cannot be substituted across models after a recorded rejection, including after restart', async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-model-rejection-'));
   const cacheFile = path.join(directory, 'summary-cache.json'), receiptFile = path.join(directory, 'forward-history.json');
@@ -248,6 +272,10 @@ test('a small timed out summary retries once and reports failure without committ
 });
 
 test('recovery splitting preserves the entire input and Unicode; explicit model refusals do not retry', async () => {
+  assert.equal(recoverySlices('short'), null);
+  assert.equal(recoverySlices('😀', { allowShort: true }), null);
+  assert.deepEqual(recoverySlices('😀a', { allowShort: true }), ['😀', 'a']);
+  assert.deepEqual(recoverySlices('a\n', { allowShort: true }), ['a', '\n']);
   for (const text of ['😀'.repeat(10001), 'A'.repeat(5000) + '\n' + 'B'.repeat(5000)]) {
     const slices = recoverySlices(text); assert.equal(slices.length, 2); assert.equal(slices.join(''), text);
     assert.ok(slices.every(slice => slice && !/^[\uDC00-\uDFFF]/.test(slice) && !/[\uD800-\uDBFF]$/.test(slice)));

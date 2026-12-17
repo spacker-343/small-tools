@@ -4,6 +4,18 @@ const LIMIT = 8 * 1024 * 1024;
 function responseError(code, message, diagnostics) {
   const error = new Error(message); error.code = code; error.responseDiagnostics = diagnostics; return error;
 }
+const refusals = new Set(['PROMPT_BLOCKED', 'SAFETY', 'RECITATION', 'BLOCKLIST', 'PROHIBITED_CONTENT',
+  'SPII', 'IMAGE_SAFETY', 'IMAGE_PROHIBITED_CONTENT', 'IMAGE_RECITATION', 'MODEL_ARMOR']);
+function finishCode(reason) {
+  if (reason === 'MALFORMED_FUNCTION_CALL') return 'EDIT_SUMMARY_MALFORMED_CALL';
+  if (reason === 'MAX_TOKENS' || reason === 'CONTINUATION') return 'EDIT_SUMMARY_TRUNCATED';
+  // An unknown termination is never usable or retried. It does not by itself
+  // establish a refusal for later requests at the same checkpoint.
+  return refusals.has(reason) ? 'EDIT_SUMMARY_REJECTED' : 'EDIT_SUMMARY_STOPPED';
+}
+function finishError(reason, diagnostics) {
+  return responseError(finishCode(reason), '摘要模型未完整生成：' + reason, { ...diagnostics, finishReason: reason });
+}
 function rejected(response) {
   if (response?.promptFeedback?.blockReason && response.promptFeedback.blockReason !== 'BLOCK_REASON_UNSPECIFIED') return 'PROMPT_BLOCKED';
   const reason = response?.candidates?.find(item => (item.index ?? 0) === 0)?.finishReason;
@@ -26,10 +38,21 @@ function findResponseRejection(buffer, headers = {}) {
       const data = event.split('\n').filter(line => line.startsWith('data:')).map(line => line.slice(5).replace(/^ /, '')).join('\n');
       try { return [JSON.parse(data)]; } catch { return []; }
     });
+    // A later explicit block or truncation always wins over a format error.
+    let malformed, terminal, serviceError = false;
     for (const value of values) {
-      const reason = rejected(value?.response || value);
-      if (reason) return responseError('EDIT_SUMMARY_REJECTED', '摘要模型未完整生成：' + reason, { bytes: buffer.length, finishReason: reason });
+      const response = value?.response || value;
+      if (value?.error || response?.error) serviceError = true;
+      const reason = rejected(response);
+      if (!reason) continue;
+      const error = finishError(reason, { bytes: buffer.length });
+      if (error.code === 'EDIT_SUMMARY_REJECTED') return error;
+      if (error.code === 'EDIT_SUMMARY_MALFORMED_CALL') malformed = error;
+      else terminal = error;
     }
+    if (terminal) return terminal;
+    if (serviceError) return responseError('EDIT_SUMMARY_SERVICE_ERROR', '摘要模型返回错误', { bytes: buffer.length });
+    return malformed || null;
   } catch {}
   return null;
 }
@@ -69,8 +92,7 @@ function extractText(buffer, headers = {}) {
     if (!candidate) return;
     const reason = candidate.finishReason;
     if (reason && !['STOP', 'FINISH_REASON_UNSPECIFIED'].includes(reason)) {
-      diagnostics.finishReason = /^[A-Z_]{1,64}$/.test(reason) ? reason : 'UNKNOWN';
-      fail('EDIT_SUMMARY_REJECTED', '摘要模型未完整生成：' + diagnostics.finishReason);
+      throw finishError(/^[A-Z_]{1,64}$/.test(reason) ? reason : 'UNKNOWN', diagnostics);
     }
     for (const part of candidate.content?.parts || []) {
       if (part.thought || typeof part.text !== 'string') continue;
@@ -100,4 +122,4 @@ function extractText(buffer, headers = {}) {
   if (!result.trim()) fail('EDIT_SUMMARY_EMPTY', '摘要模型未返回可用文本');
   return result.trim();
 }
-module.exports = { extractText, findResponseRejection };
+module.exports = { extractText, findResponseRejection, finishCode };
