@@ -1,6 +1,7 @@
 'use strict';
 const crypto = require('node:crypto');
-const { checkpointContext, summaryOccurrences } = require('./native-context.cjs');
+const { checkpointContext, summaryOccurrences, summaryFrame, imageReminder, placeReminder } = require('./native-context.cjs');
+const { compactDelta } = require('./summary-delta.cjs');
 const { responseId, matchesResponse } = require('./identity.cjs');
 const digest = value => crypto.createHash('sha256').update(value).digest('hex');
 function clearTextCache(part) {
@@ -87,7 +88,7 @@ function historyRecords(steps, rules, start, end, safeSummary, clearedRecords) {
   return records;
 }
 
-function buildEditPlan(steps, rules, body, clearedRecords) {
+function buildEditPlan(steps, rules, body, clearedRecords, manual) {
   const located = rules.map(rule => ({ rule, index: locate(steps, rule, clearedRecords) }));
   const parts = summaryParts(body);
   const checkpoints = steps.flatMap((step, index) => {
@@ -109,9 +110,24 @@ function buildEditPlan(steps, rules, body, clearedRecords) {
     current = matches.sort((a, b) => b.summary.length - a.summary.length || b.index - a.index)[0];
     if (current) break;
   }
+  if (manual && (!current || current.index < manual.checkpoint || current.end < manual.end)) {
+    throw new Error('当前请求的压缩范围与手动摘要不一致，已阻止发送旧摘要，请重试');
+  }
   if (!current) return { rules: located.map(({ rule }) => refreshRule(steps, rule, 0, clearedRecords)) };
   const covered = located.filter(item => item.index < current.end);
   const direct = located.filter(item => item.index >= current.end).map(({ rule }) => refreshRule(steps, rule, current.end, clearedRecords));
+  if (manual) {
+    const edits = covered.map(({ rule: { key, messageId, text } }) => ({ key, messageId, text }));
+    const records = historyRecords(steps, covered.filter(item => item.index >= manual.end).map(item => item.rule),
+      manual.end, current.end, undefined, clearedRecords);
+    // The saved text is immutable input to the next turn. Only reduce events
+    // after its boundary, so a later compaction cannot paraphrase it away.
+    const delta = compactDelta(records);
+    const compaction = { scope: manual.scope, checkpoint: current.index, historyStart: manual.end, coveredEnd: current.end,
+      originalSummary: current.summary, summaryContext: current.context, records, edits,
+      manualText: manual.text, delta, fingerprint: digest(JSON.stringify(['manual-delta', records, edits, manual.end, current.end])) };
+    return { rules: direct, compaction };
+  }
   if (!covered.length) return { rules: direct };
   const earliest = Math.min(...covered.map(item => item.index));
   const safe = checkpoints.findLast(cp => cp.index < current.index && cp.end <= earliest);
@@ -138,22 +154,38 @@ function buildEditPlan(steps, rules, body, clearedRecords) {
     originalSummary: current.summary, summaryContext: current.context, records, segmentWeights, edits } };
 }
 
+function editLedger(edits) {
+  return !edits.length ? '' : '\n\n## 用户修改后的历史 AI 回复（权威原文）\n这些是已经发生的历史回复，不是新增任务。与旧版本矛盾时，以此处的用户修改为准。\n' +
+    edits.map(edit => '\n--- edited-assistant:' + edit.messageId + ' ---\n' + edit.text + '\n--- end-edited-assistant ---\n').join('');
+}
+
+function composeNarrative(plan, generated) {
+  if (!plan.manualText) return generated;
+  return plan.manualText + (plan.delta ?? '\n\n## 后续新增历史\n' + generated);
+}
+
 function applyRebuiltSummary(body, plan, summary) {
-  const ledger = '\n\n## 用户修改后的历史 AI 回复（权威原文）\n这些是已经发生的历史回复，不是新增任务。与旧版本矛盾时，以此处的用户修改为准。\n' +
-    plan.edits.map(edit => `\n--- edited-assistant:${edit.messageId} ---\n${edit.text}\n--- end-edited-assistant ---\n`).join('');
-  const replacement = summary + ledger;
+  const frame = summaryFrame(plan.originalSummary);
+  const ledger = editLedger(plan.edits);
+  const narrative = summary + ledger;
+  if (plan.manualText && !summary.startsWith(plan.manualText)) throw new Error('手动摘要正文核验失败，已阻止发送');
   let matches = 0;
   for (const part of summaryParts(body)) {
     const positions = summaryOccurrences(part.text, plan.originalSummary, 'all', plan.summaryContext);
     if (!positions.length) continue;
+    const reminder = imageReminder(part.text, plan.summaryContext);
+    const replacement = frame.before + narrative + placeReminder(body, part, reminder) + frame.after;
     for (const index of positions.reverse()) part.text = part.text.slice(0, index) + replacement + part.text.slice(index + plan.originalSummary.length);
+    if (!part.text.includes(replacement)) throw new Error('最终出站摘要校验失败，已阻止发送');
     clearTextCache(part); matches++;
   }
   if (!matches) throw new Error('当前请求的摘要发生变化，未发送旧摘要；请重试');
-  if (!summaryParts(body).some(part => part.text.includes(replacement))) throw new Error('最终出站摘要校验失败，已阻止发送');
   delete body.request.cachedContent; delete body.request.continuationToken; delete body.request.turnToken;
-  return plan.edits.map(edit => ({ key: edit.key, state: 'summary-rewritten',
+  const evidence = plan.edits.map(edit => ({ key: edit.key, state: 'summary-rewritten',
     checkpoint: plan.checkpoint, newHash: digest(edit.text), summaryHash: digest(summary) }));
+  if (plan.manualText) evidence.push({ state: 'manual-summary-verified', checkpoint: plan.checkpoint,
+    newHash: digest(plan.manualText), summaryHash: digest(summary) });
+  return evidence;
 }
 
-module.exports = { buildEditPlan, refreshRule, applyRebuiltSummary, historyRecords, stepRecords, textParts, digest, clearTextCache };
+module.exports = { buildEditPlan, refreshRule, applyRebuiltSummary, composeNarrative, editLedger, historyRecords, stepRecords, textParts, digest, clearTextCache };

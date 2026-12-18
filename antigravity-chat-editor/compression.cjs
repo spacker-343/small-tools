@@ -1,5 +1,5 @@
 'use strict';
-const { checkpointContext, summaryOccurrences, PREAMBLE } = require('./native-context.cjs');
+const { checkpointContext, summaryOccurrences, imageReminder, placeReminder, PREAMBLE } = require('./native-context.cjs');
 const { digest, clearTextCache } = require('./history.cjs');
 
 const MAX_BYTES = 12 * 1024;
@@ -98,19 +98,20 @@ function sources(steps, end, skills) {
 function matchCheckpoint(steps, text) {
   for (let index = steps.length - 1; index >= 0; index--) {
     const step = steps[index], cp = step?.checkpoint;
-    if (step?.status !== 'CORTEX_STEP_STATUS_DONE' || !cp?.sessionSummary?.includes(RESUME)) continue;
+    if (step?.status !== 'CORTEX_STEP_STATUS_DONE' || !cp?.sessionSummary) continue;
     const end = cp.includedStepIndexEnd ?? index;
     if (!Number.isSafeInteger(end) || end <= 0 || end > index) continue;
     const [offset] = summaryOccurrences(text, cp.sessionSummary, 'field', checkpointContext(cp));
     if (offset === undefined) continue;
-    const skills = selectedSkills(cp);
-    if (!skills.length) return;
-    return { index, offset, length: cp.sessionSummary.length, note: sources(steps, end, skills) };
+    const skills = cp.sessionSummary.includes(RESUME) && !text.includes(MARKER) ? selectedSkills(cp) : [];
+    const reminder = imageReminder(text, checkpointContext(cp));
+    if (!skills.length && !reminder) return;
+    return { index, offset, length: cp.sessionSummary.length, reminder, note: skills.length ? sources(steps, end, skills) : '' };
   }
 }
 
 function withSources(summary, note) {
-  if (summary.includes(MARKER)) return summary;
+  if (!note || summary.includes(MARKER)) return summary;
   const at = summary.lastIndexOf(RESUME);
   if (at < 0) return summary + '\n\n' + note;
   const rules = summary.slice(at)
@@ -128,8 +129,9 @@ function createCheckpointRetention(loadSteps) {
     const first = body?.request?.contents?.[0];
     if (!scope || first?.role !== 'user' || !Array.isArray(first.parts)) return;
     const part = first.parts.find(item => typeof item?.text === 'string' &&
-      item.text.startsWith('<CONTEXT_SUMMARY>' + PREAMBLE) && item.text.includes(RESUME) &&
-      item.text.includes('SKILL.md') && !item.text.includes(MARKER));
+      item.text.startsWith('<CONTEXT_SUMMARY>' + PREAMBLE) &&
+      ((item.text.includes(RESUME) && item.text.includes('SKILL.md') && !item.text.includes(MARKER)) ||
+       item.text.includes('[Attachment: image/')));
     if (!part || (!currentSteps && !loadSteps)) return;
     const key = scope + '/' + digest(part.text);
     // The Edit path already has live, rehydrated steps. A prior lightweight
@@ -145,11 +147,15 @@ function createCheckpointRetention(loadSteps) {
       if (!match) return;
       return {
         checkpoint: match.index,
-        enrich: summary => withSources(summary, match.note),
+        // A user-edited narrative can quote the host's rules as examples.
+        // Never rewrite or interrupt those bytes when adding references.
+        enrich: (summary, narrativeOnly = false) => narrativeOnly && match.note
+          ? summary + '\n\n' + match.note : withSources(summary, match.note),
         apply() {
           const end = match.offset + match.length;
           const summary = part.text.slice(match.offset, end);
-          part.text = part.text.slice(0, match.offset) + withSources(summary, match.note) + part.text.slice(end);
+          const note = placeReminder(body, part, match.reminder);
+          part.text = part.text.slice(0, match.offset) + withSources(summary, match.note) + note + part.text.slice(end);
           clearTextCache(part);
           delete body.request.cachedContent;
           delete body.request.continuationToken;

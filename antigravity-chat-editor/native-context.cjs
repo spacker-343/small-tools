@@ -1,5 +1,8 @@
 'use strict';
 const { isDeepStrictEqual } = require('node:util');
+const { createHash } = require('node:crypto');
+const mediaHash = data => typeof data === 'string' && data.length > 0
+  ? createHash('sha256').update(data).digest('hex') : undefined;
 const PREAMBLE = '\nThe following is a summary of the conversation history that has been truncated to fit within the context window:\n\n';
 const REQUEST_HEADER = '# User Requests\nThe following were the most recent user requests in chronological order:\n';
 const BACKGROUND_HEADER = '\n\n# Running Background Tasks\nThe following background tasks were running at the time this checkpoint was created.\n' +
@@ -12,7 +15,8 @@ const LOGS_FOOTER = '\n\n# Conversation Logs\nStart with the compact transcript;
 function checkpointContext(cp) {
   return {
     capturedUserRequests: cp.capturedUserRequests?.map(request => ({ text: request.text,
-      media: request.media?.map(({ mimeType, uri, displayName }) => ({ mimeType, uri, displayName })) })),
+      media: request.media?.map(({ mimeType, uri, displayName, data }) => ({ mimeType, uri, displayName,
+        ...(data && { dataHash: mediaHash(data) }) })) })),
     artifactSnapshots: cp.artifactSnapshots,
     subagentSnapshots: cp.subagentSnapshots,
     totalSubagentCount: cp.totalSubagentCount,
@@ -151,4 +155,51 @@ function summaryOccurrences(text, summary, stage = 'all', context = {}) {
   return nativeTailMatches(text.slice(close + '</summary>'.length, end), context) ? [position] : [];
 }
 
-module.exports = { checkpointContext, summaryOccurrences, PREAMBLE };
+// Only the narrative is editable. Keep the host's actual resumption contract
+// (including its version-specific wording), never a copy from an older turn.
+function summaryFrame(text) {
+  const open = /^\s*<summary>[ \t]*\r?\n?/.exec(text)?.[0] || '';
+  const close = open && /(?:\r?\n)?<\/summary>\s*$/.exec(text)?.[0] || '';
+  const body = text.slice(open.length, text.length - close.length);
+  const intro = /^RESUMING MY OWN TASK IN PROGRESS\.[^\r\n]*(?:\r?\n)+/.exec(body)?.[0] || '';
+  const boundary = body.lastIndexOf('\nRESUME RULES (');
+  const end = boundary >= intro.length ? boundary : body.length;
+  return { before: open + intro, text: body.slice(intro.length, end), after: body.slice(end) + close };
+}
+
+// Keep the media bytes and the latest user turn intact. Scope the reminder
+// to attachment references validated against this exact checkpoint.
+function imageReminder(text, context) {
+  if (!text.startsWith('<CONTEXT_SUMMARY>' + PREAMBLE) || !text.includes(REQUEST_HEADER)) return '';
+  const numbers = [], images = [];
+  for (const [index, request] of (context?.capturedUserRequests || []).entries()) {
+    const referenced = request.media?.filter(m => /^image\//i.test(m.mimeType) && m.uri &&
+        text.includes('\n  - [Attachment: ' + m.mimeType + ' (' + m.uri + ')]'));
+    if (!referenced?.length) continue;
+    images.push(...referenced.map(({ mimeType, uri, dataHash }) => ({ mimeType, uri, dataHash })));
+    numbers.push(index + 1);
+  }
+  if (!numbers.length) return '';
+  return { images, text: 'Historical images from request(s) ' + numbers.join(', ') + ' in this checkpoint belong to those earlier turns. ' +
+    'They do not indicate a new upload or a change of task. Resume the active task and its next steps unless the user gives a newer instruction. ' +
+    'This applies only to the listed historical images. Follow any new user messages and attachments normally.' };
+}
+
+function placeReminder(body, part, reminder) {
+  if (!reminder) return '';
+  const parts = body.request.contents[0].parts;
+  // A standalone media tail otherwise looks like a fresh, uncaptioned
+  // screenshot. Don't cross an intervening text part or another user turn.
+  if (parts[0] === part && parts.length === reminder.images.length + 1 && parts.slice(1).every((item, index) => {
+    const media = item.inlineData || item.inline_data || item.fileData || item.file_data;
+    const ref = reminder.images[index], uri = media?.fileUri || media?.file_uri;
+    const verified = uri ? uri === ref.uri : ref.dataHash && mediaHash(media?.data) === ref.dataHash;
+    return !item.text && ref.mimeType === (media?.mimeType || media?.mime_type) && verified;
+  })) {
+    parts.push({ text: reminder.text });
+    return '';
+  }
+  return '\n\n' + reminder.text + '\n';
+}
+
+module.exports = { checkpointContext, summaryOccurrences, summaryFrame, imageReminder, placeReminder, PREAMBLE };
