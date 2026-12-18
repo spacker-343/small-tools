@@ -10,7 +10,43 @@ const { flushSync } = require('react-dom');
 const { findResponse } = require('../renderer.js');
 const script = fs.readFileSync(path.join(__dirname, '../renderer.js'), 'utf8');
 
-test('shows scoped summary progress, updates it, and clears it after forwarding or a polling error', async () => {
+test('summary dialog targets the visible side question, keeps drafts on failure and saves silently', async () => {
+  const main = '11111111-1111-4111-8111-111111111111', side = '22222222-2222-4222-8222-222222222222';
+  const dom = new JSDOM('<div data-testid="conversation-view" data-cascade-id="' + main +
+    '"></div><div data-testid="side-question-tab-conversation" data-cascade-id="' + side + '"></div>',
+    { url: 'https://127.0.0.1/c/' + main, pretendToBeVisual: true, runScripts: 'outside-only' });
+  const w = dom.window, doc = w.document, calls = [];
+  let reject = true;
+  w.agyChatEditor = { invoke: async data => {
+    if (data.action === 'list') return { rules: [] };
+    calls.push(data);
+    if (data.action === 'summary-read') return { scope: side, index: 12, text: 'effective', native: 'native', ledger: 'edited', revision: 'rev' };
+    if (reject) throw new Error('stale');
+    return { ok: true };
+  } };
+  try {
+    w.eval(script);
+    assert.equal(doc.querySelectorAll('.agy-summary-open').length, 2);
+    await doc.querySelector('[data-scope="' + side + '"]').onclick();
+    const dialog = doc.querySelector('.agy-summary-panel');
+    const draft = dialog.querySelector('textarea');
+    assert.equal(draft.value, 'effective');
+    draft.value = '**draft**';
+    dialog.querySelector('[data-action=compare]').click();
+    assert.equal(dialog.querySelector('[readonly]').value, 'native');
+    await dialog.querySelector('[data-action=save]').onclick();
+    assert.equal(dialog.querySelector('[role=alert]').textContent, 'stale');
+    assert.equal(draft.value, '**draft**');
+    reject = false;
+    await dialog.querySelector('[data-action=save]').onclick();
+    assert.equal(calls.at(-1).scope, side); assert.equal(calls.at(-1).revision, 'rev');
+    assert.equal(calls.at(-1).text, '**draft**');
+    assert.equal(doc.querySelector('.agy-summary-panel'), null);
+    assert.equal(doc.querySelector('.agy-edit-notice'), null);
+  } finally { w.dispatchEvent(new w.Event('pagehide')); w.close(); }
+});
+
+test('keeps scoped summary progress in the button title, updates it, and clears it after forwarding or a polling error', async () => {
   const id = '11111111-1111-4111-8111-111111111111';
   const dom = new JSDOM('<div data-testid="conversation-view" data-cascade-id="' + id + '"></div>',
     { url: 'https://127.0.0.1/c/' + id, pretendToBeVisual: true, runScripts: 'outside-only' });
@@ -21,37 +57,38 @@ test('shows scoped summary progress, updates it, and clears it after forwarding 
   const settle = () => new Promise(resolve => setTimeout(resolve, 0));
   try {
     w.eval(script); await settle();
-    assert.match(w.document.querySelector('[role="status"]').textContent, /3\/10/);
+    assert.equal(w.document.querySelector('.agy-history-progress,[role="status"]'), null);
+    assert.match(w.document.querySelector('.agy-summary-open').title, /3\/10/);
     const draft = w.document.createElement('section'); draft.className = 'agy-edit-dialog';
     const textarea = w.document.createElement('textarea'); textarea.value = 'UNSAVED_DRAFT'; draft.append(textarea); w.document.body.append(draft);
     last = { ...last, chunk: 6 }; tick(); await settle();
-    assert.match(w.document.querySelector('.agy-history-progress').textContent, /6\/10/);
+    assert.match(w.document.querySelector('.agy-summary-open[title]').title, /6\/10/);
     assert.equal(textarea.value, 'UNSAVED_DRAFT');
     last = { ...last, phase: 'map', completed: 4, cacheHits: 3 }; tick(); await settle();
-    assert.match(w.document.querySelector('.agy-history-progress').textContent, /已完成 4\/10/);
-    assert.match(w.document.querySelector('.agy-history-progress').textContent, /复用 3 段/);
+    assert.match(w.document.querySelector('.agy-summary-open[title]').title, /已完成 4\/10/);
+    assert.match(w.document.querySelector('.agy-summary-open[title]').title, /复用 3 段/);
     last = { ...last, phase: 'retry', recoveries: 1 }; tick(); await settle();
-    assert.match(w.document.querySelector('.agy-history-progress').textContent, /正在自动恢复/);
+    assert.match(w.document.querySelector('.agy-summary-open[title]').title, /正在自动恢复/);
     assert.equal(textarea.value, 'UNSAVED_DRAFT');
     last = { ...last, phase: 'merge', completed: 10 }; tick(); await settle();
-    assert.match(w.document.querySelector('.agy-history-progress').textContent, /正在合并/);
+    assert.match(w.document.querySelector('.agy-summary-open[title]').title, /正在合并/);
     last = { state: 'summary-building', scope: 'another-conversation', chunk: 7, chunks: 10 }; tick(); await settle();
-    assert.equal(w.document.querySelector('.agy-history-progress'), null);
+    assert.equal(w.document.querySelector('.agy-summary-open[title]'), null);
     last = { state: 'summary-ready', scope: id }; tick(); await settle();
-    assert.match(w.document.querySelector('.agy-history-progress').textContent, /更新完成/);
+    assert.equal(w.document.querySelector('.agy-summary-open[title]'), null);
     last = { state: 'forwarded', status: 200 }; tick(); await settle();
-    assert.equal(w.document.querySelector('.agy-history-progress'), null);
+    assert.equal(w.document.querySelector('.agy-summary-open[title]'), null);
     last = { state: 'summary-building', scope: id, chunk: 2, chunks: 10 }; tick(); await settle();
     last = { state: 'blocked' }; tick(); await settle();
-    assert.equal(w.document.querySelector('.agy-history-progress'), null);
+    assert.equal(w.document.querySelector('.agy-summary-open[title]'), null);
     assert.equal(textarea.value, 'UNSAVED_DRAFT');
     last = { state: 'summary-building', scope: id, chunk: 2, chunks: 10 }; tick(); await settle();
     failed = true; tick(); await settle();
-    assert.equal(w.document.querySelector('.agy-history-progress'), null);
+    assert.equal(w.document.querySelector('.agy-summary-open[title]'), null);
   } finally { w.dispatchEvent(new w.Event('pagehide')); w.close(); }
 });
 
-test('shows progress for a visible child conversation but not hidden or unrelated conversations', async () => {
+test('keeps progress in the button title for a visible child conversation but not hidden or unrelated conversations', async () => {
   const id = '11111111-1111-4111-8111-111111111111', child = '22222222-2222-4222-8222-222222222222';
   const dom = new JSDOM('<main data-testid="conversation-view" data-cascade-id="' + id + '"></main>' +
     '<aside><div data-testid="subagent-tab-conversation" data-cascade-id="' + child + '"></div></aside>',
@@ -64,14 +101,14 @@ test('shows progress for a visible child conversation but not hidden or unrelate
   try {
     w.eval(script); await settle();
     assert.equal(w.document.querySelector('.agy-tools-toolbar, .agy-tools-overlay'), null);
-    assert.match(w.document.querySelector('.agy-history-progress').textContent, /2\/4/);
+    assert.match(w.document.querySelector('.agy-summary-open[title]').title, /2\/4/);
     w.document.querySelector('aside').style.display = 'none'; tick(); await settle();
-    assert.equal(w.document.querySelector('.agy-history-progress'), null);
+    assert.equal(w.document.querySelector('.agy-summary-open[title]'), null);
     w.document.querySelector('aside').style.display = ''; tick(); await settle();
-    assert.ok(w.document.querySelector('.agy-history-progress'));
+    assert.ok(w.document.querySelector('.agy-summary-open[title]'));
     assert.doesNotMatch(w.document.body.textContent, /整理工具日志/);
     last = { ...last, scope: 'unrelated' }; tick(); await settle();
-    assert.equal(w.document.querySelector('.agy-history-progress'), null);
+    assert.equal(w.document.querySelector('.agy-summary-open[title]'), null);
   } finally { w.dispatchEvent(new w.Event('pagehide')); w.close(); }
 });
 
