@@ -3,11 +3,13 @@ const { app, ipcMain, webContents, webFrameMain } = require('electron');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { performance } = require('node:perf_hooks');
 const https = require('node:https');
 const { createProxy } = require('./proxy.cjs');
 const { buildEditPlan, refreshRule } = require('./history.cjs');
 const { matchesResponse } = require('./identity.cjs');
-const { createHistoryArchive } = require('./history-archive.cjs');
+const { createHistoryArchive, anchor } = require('./history-archive.cjs');
+const { createBranches } = require('./branches.cjs');
 const { createTrajectoryReader } = require('./trajectory.cjs');
 const { selectCheckpointStep } = require('./compression.cjs');
 const { createReceipts } = require('./receipts.cjs');
@@ -28,10 +30,12 @@ function start(languageServer) {
   if (globalThis.__agyChatEditorRuntime) throw new Error('请先卸载旧的运行时实例');
   let rules = fs.existsSync(EDITS) ? JSON.parse(fs.readFileSync(EDITS, 'utf8')) : [];
   if (!Array.isArray(rules)) throw new Error('编辑规则文件损坏');
+  let lastSaveUs = 0;
   let relay, activation, activatedPid, upstream, saving = false, stopped = false;
   let last = { state: 'ready' }; const listeners = [];
   const recordReceipt = createReceipts(LOCAL);
   const historyArchive = createHistoryArchive(path.join(LOCAL, 'history-archive'));
+  const branches = createBranches({ directory: LOCAL, archive: historyArchive, getSteps, localRules: () => rules });
   function trusted(frame) {
     try { return new URL(frame.url).origin === new URL(languageServer.getLsBaseUrl()).origin; } catch { return false; }
   }
@@ -82,7 +86,8 @@ function start(languageServer) {
       if (!original || new URL(original).protocol !== 'https:') throw new Error('无法确认原始模型服务地址');
       upstream = original;
       if (!relay) {
-        relay = createProxy({ upstream, getRules: () => rules, summaryCacheFile: path.join(LOCAL, 'summary-cache.json'),
+        relay = createProxy({ upstream, getRules: branches.effective, prepareScope: branches.ensure,
+          summaryCacheFile: path.join(LOCAL, 'summary-cache.json'),
           summaryReceiptFile: path.join(LOCAL, 'forward-history.json'),
           loadCheckpointSteps: async cascadeId => {
             const result = await call('GetCascadeTrajectorySteps',
@@ -128,7 +133,8 @@ function start(languageServer) {
         Buffer.byteLength(input.text) > 1024 * 1024) throw new Error('无效消息');
     saving = true;
     try {
-      await activate(); const steps = await getSteps(cascadeId);
+      await activate(); await branches.ensure(cascadeId);
+      const steps = await getSteps(cascadeId);
       const matches = steps.map((step, index) => ({ step, index })).filter(({ step }) =>
         matchesResponse(step.plannerResponse, step.metadata, input.messageId) && step.plannerResponse?.response === input.original);
       if (matches.length !== 1 || !['CORTEX_STEP_STATUS_DONE', 'CORTEX_STEP_STATUS_CLEARED'].includes(matches[0].step.status)) throw new Error('消息已变化或尚未完成，请重新打开编辑器');
@@ -136,28 +142,44 @@ function start(languageServer) {
       const target = matches[0].index;
       const segment = steps.slice(0, target).findLastIndex(step => step.checkpoint) + 1;
       const matching = steps.map((step, index) => ({ step, index })).filter(({ step, index }) => index >= segment && step.plannerResponse?.response === input.original);
-      const existing = rules.filter(item => item.cascadeId === cascadeId &&
+      const existing = branches.effective().filter(item => item.cascadeId === cascadeId &&
         matchesResponse(matches[0].step.plannerResponse, matches[0].step.metadata, item.messageId));
       if (existing.length > 1) throw new Error('同一回复存在重复编辑规则，请先核对编辑记录');
       const messageId = existing[0]?.messageId || input.messageId;
       const key = cascadeId + '/' + messageId;
-      const rule = { key, cascadeId, sourceCascadeId: input.cascadeId, messageId, index: input.index,
+      const rule = { key, cascadeId, sourceCascadeId: steps[target].metadata?.sourceTrajectoryStepInfo?.cascadeId,
+        sourceTrajectoryId: steps[target].metadata?.sourceTrajectoryStepInfo?.trajectoryId,
+        sourceAnchor: anchor(steps[target]), messageId, index: target,
         original: input.original, text: input.text, occurrence: matching.findIndex(item => item.index === target),
-        matchCount: matching.length, savedAt: Date.now() };
+        matchCount: matching.length };
       historyArchive.bindRule(cascadeId, steps, rule);
-      const next = rules.filter(item => item.key !== key); if (input.text !== input.original) next.push(rule);
+      const nowUs = Math.floor((performance.timeOrigin + performance.now()) * 1000);
+      rule.savedAtUs = lastSaveUs = Math.max(nowUs, lastSaveUs + 1);
+      rule.savedAt = Math.floor(rule.savedAtUs / 1000);
+      const next = rules.filter(item => item.key !== key);
+      if (input.text !== input.original) next.push(rule);
+      else if (branches.inherited(cascadeId, key)) next.push({ ...rule, restored: true });
       if (fs.existsSync(EDITS)) {
-        const backups = path.join(LOCAL, 'backups/edits'); fs.mkdirSync(backups, { recursive: true }); fs.copyFileSync(EDITS, path.join(backups, Date.now() + '.json'));
+        const backups = path.join(LOCAL, 'backups/edits'); fs.mkdirSync(backups, { recursive: true });
+        fs.copyFileSync(EDITS, path.join(backups, rule.savedAtUs + '.json'), fs.constants.COPYFILE_EXCL);
       }
       atomicJSON(EDITS, next); rules = next; last = { state: 'saved', key, at: Date.now() };
-      return { ok: true, rule: input.text === input.original ? null : rule, rules };
+      return { ok: true, rule: input.text === input.original ? null : rule, rules: branches.effective() };
     } finally { saving = false; }
   }
   ipcMain.removeHandler(CHANNEL);
   ipcMain.handle(CHANNEL, async (event, data) => {
     if (!trusted(event.senderFrame) || !trusted(event.sender.mainFrame)) throw new Error('禁止在非 Antigravity 页面调用');
     if (data?.action === 'save') return save(data.request);
-    if (data?.action === 'list') { await activate(); return { ok: true, rules, last, updateLocked: isUpdateLocked() }; }
+    if (data?.action === 'list') {
+      await activate();
+      const scopes = new Set(Array.isArray(data.scopes) ? data.scopes.filter(id => UUID.test(id)) : []);
+      const route = /^\/c\/([0-9a-f-]{36})/i.exec(new URL(event.senderFrame.url).pathname);
+      if (route) scopes.add(route[1]);
+      // One unavailable view must not suppress saved previews in another.
+      await Promise.allSettled([...scopes].map(branches.ensure));
+      return { ok: true, rules: branches.effective(), last, updateLocked: isUpdateLocked() };
+    }
     if (data?.action === 'status') return { ok: true, state: 'live', last, updateLocked: isUpdateLocked(), active: !!relay && activatedPid === languageServer.getLsProcess()?.pid };
     throw new Error('未知编辑器操作');
   });
@@ -178,7 +200,7 @@ function start(languageServer) {
   };
   const created = (_event, contents) => attach(contents); app.on('web-contents-created', created);
   for (const contents of webContents.getAllWebContents()) attach(contents);
-  const runtime = { activate, save, getRules: () => rules, getLast: () => last,
+  const runtime = { activate, save, getRules: branches.effective, getLast: () => last,
     async dispose() {
       stopped = true; app.off('web-contents-created', created); listeners.forEach(remove => remove()); ipcMain.removeHandler(CHANNEL);
       if (relay) { await call('SetCloudCodeURL', { url: upstream }); relay.close(); }

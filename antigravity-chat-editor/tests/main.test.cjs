@@ -7,6 +7,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const { EventEmitter } = require('node:events');
 const ID = '11111111-1111-4111-8111-111111111111';
+const CHILD = '22222222-2222-4222-8222-222222222222';
 
 test('accepts a live /c/id chat, persists an edit, and never quits the app', async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-main-test-'));
@@ -40,7 +41,10 @@ test('accepts a live /c/id chat, persists an edit, and never quits the app', asy
   process.env.AGY_UPDATE_GUARD_LOCK_FILE = lockFile;
   const module = { exports: {} };
   const context = vm.createContext({ module, exports: module.exports, __dirname: directory, process, console, Buffer, URL,
-    require: name => name === 'electron' ? electron : name === 'node:https' ? fakeHTTPS : name === './proxy.cjs' ? {
+    require: name => name === 'electron' ? electron : name === 'node:https' ? fakeHTTPS : name === './branches.cjs' ? {
+      createBranches: options => require('../branches.cjs').createBranches({ ...options,
+        lineage: async (_, scope) => scope === CHILD ? [{ scope: ID, end: 0, atUs: (Date.now() + 1000) * 1000 }] : [] }),
+    } : name === './proxy.cjs' ? {
       createProxy: () => ({ once() {}, listen(_port, _host, callback) { callback(); }, address: () => ({ port: 23456 }), close() {} }),
     } : name.startsWith('./') ? require(path.join(__dirname, '..', name)) : require(name) });
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../main.cjs'), 'utf8'), context);
@@ -78,6 +82,17 @@ test('accepts a live /c/id chat, persists an edit, and never quits the app', asy
     assert.equal(calls.filter(call => call.method === 'SetCloudCodeURL').length, beforeConcurrent + 1);
     const bad = { senderFrame: { url: 'https://evil.example/c/' + ID }, sender: { mainFrame: frame } };
     await assert.rejects(handler(bad, { action: 'list' }), /禁止/);
+    const sideList = await handler(event, { action: 'list', scopes: [ID, CHILD] });
+    assert.equal(sideList.rules.find(rule => rule.cascadeId === CHILD).text, 'edited');
+    const saveChild = text => handler(event, { action: 'save', request: { index: 0, cascadeId: ID,
+      viewCascadeId: CHILD, messageId: 'bot-a', original: 'original', text } });
+    const childEdit = await saveChild('independent');
+    assert.equal(childEdit.rules.find(rule => rule.cascadeId === ID).text, 'edited');
+    assert.equal(childEdit.rules.find(rule => rule.cascadeId === CHILD).text, 'independent');
+    const childReset = await saveChild('original');
+    assert.equal(childReset.rules.length, 1);
+    assert.equal(childReset.rules[0].cascadeId, ID);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(directory, '.local/edits.json'))).find(rule => rule.cascadeId === CHILD).restored, true);
     const reverted = await handler(event, { action: 'save', request: { index: 0, cascadeId: ID,
       messageId: 'bot-a', original: 'original', text: 'original' } });
     assert.equal(reverted.rules.length, 0);
@@ -112,7 +127,7 @@ test('accepts a live /c/id chat, persists an edit, and never quits the app', asy
     const longSaved = await handler(event, { action: 'save', request: { index: 1, cascadeId: ID, viewCascadeId: ID,
       messageId: 'content:native-content-a', original: 'native reply without messageId', text: '**edited in a long session**' } });
     assert.equal(longSaved.rules[0].text, '**edited in a long session**');
-    assert.equal(JSON.parse(fs.readFileSync(path.join(directory, '.local/edits.json')))[0].text, '**edited in a long session**');
+    assert.equal(JSON.parse(fs.readFileSync(path.join(directory, '.local/edits.json'))).find(rule => rule.cascadeId === ID).text, '**edited in a long session**');
     const duplicate = id => ({ status: 'CORTEX_STEP_STATUS_DONE', plannerResponse: { messageId: id, response: 'original' } });
     const refreshed = module.exports.refreshRule([duplicate('bot-a'), duplicate('bot-b'), duplicate('bot-c')],
       { cascadeId: ID, messageId: 'bot-a', original: 'original', text: 'edited', occurrence: 0, matchCount: 2 });

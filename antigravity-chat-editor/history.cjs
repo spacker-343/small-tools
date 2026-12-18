@@ -126,8 +126,14 @@ function buildEditPlan(steps, rules, body, clearedRecords) {
     return JSON.stringify(source).length + 1;
   });
   const edits = coveredRules.map(rule => ({ key: rule.key, messageId: rule.messageId, text: rule.text }));
+  // Only an edit bound to a native inherited step can authorize a cache
+  // lookup outside the current scope. Never use a prompt-provided scope.
+  const inherited = coveredRules.filter(rule => rule.inheritedFrom && rule.sourceAnchor).map(rule => ({
+    key: rule.key, scopes: [...new Set([rule.inheritedFrom, rule.sourceCascadeId].filter(Boolean))],
+  }));
   const fingerprint = digest(JSON.stringify({ summary: current.summary, records, edits }));
   return { rules: direct, compaction: { fingerprint, checkpoint: current.index, scope: rules[0]?.cascadeId,
+    ...(inherited.length ? { inherited } : {}),
     historyStart: safe?.end || 0, coveredEnd: current.end,
     originalSummary: current.summary, summaryContext: current.context, records, segmentWeights, edits } };
 }

@@ -6,7 +6,7 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const terminal = new Set(['DONE', 'ERROR', 'CANCELED', 'INTERRUPTED', 'HALTED'].map(value => 'CORTEX_STEP_STATUS_' + value));
 
 function anchor(step) {
-  const metadata = step.metadata, source = metadata?.sourceTrajectoryStepInfo;
+  const metadata = step?.metadata, source = metadata?.sourceTrajectoryStepInfo;
   const sourceIndex = source?.stepIndex ?? 0; // Protobuf JSON omits scalar zero.
   if (!UUID.test(source?.cascadeId || '') || !UUID.test(source?.trajectoryId || '') ||
       !Number.isInteger(sourceIndex) || sourceIndex < 0 || !metadata.createdAt) return null;
@@ -17,7 +17,27 @@ function anchor(step) {
 }
 
 function createHistoryArchive(directory, maxBytes = 32 * 1024 * 1024) {
+  function readSource(scope) {
+    if (!UUID.test(scope || '')) throw new Error('无效历史来源');
+    const file = path.join(directory, scope + '.json');
+    if (!fs.existsSync(file)) return null;
+    if (fs.statSync(file).size > maxBytes) throw new Error('本地历史缓存超过容量限制');
+    const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (data.version !== 1 || data.scope !== scope || !data.entries) throw new Error('本地历史来源不兼容');
+    return data;
+  }
   return {
+    origin(rule) {
+      const saved = readSource(rule.cascadeId);
+      const origin = saved?.ruleOrigins?.[rule.key];
+      if (origin?.signature === digest(JSON.stringify([rule.cascadeId, rule.messageId, rule.original])) && origin.anchor) return origin;
+      const entry = saved?.entries[rule.index];
+      if (entry?.anchor && entry.hash === digest(JSON.stringify(entry.records)) &&
+          entry.records.some(row => row.kind === 'assistant' && row.messageId === rule.messageId && row.text === rule.original)) {
+        return { anchor: entry.anchor, index: rule.index };
+      }
+      return null;
+    },
     bindRule(scope, steps, rule) {
       this.partitionRules(scope, steps, [rule]);
       const saved = JSON.parse(fs.readFileSync(path.join(directory, scope + '.json'), 'utf8'));
@@ -42,8 +62,8 @@ function createHistoryArchive(directory, maxBytes = 32 * 1024 * 1024) {
         const signature = digest(JSON.stringify([scope, rule.messageId, rule.original]));
         if (found.length) {
           const bound = origins[rule.key];
-          if (found.length === 1 && bound?.signature === signature && bound.anchor &&
-              anchor(found[0].step) !== bound.anchor) {
+          if (found.length === 1 && ((bound?.signature === signature && bound.anchor &&
+              anchor(found[0].step) !== bound.anchor) || (rule.sourceAnchor && anchor(found[0].step) !== rule.sourceAnchor))) {
             throw new Error('编辑绑定的原生消息来源存在冲突或无法核验，已阻止应用修改');
           }
           if (found.length === 1 && found[0].step.plannerResponse?.response === rule.original) {
@@ -83,7 +103,7 @@ function createHistoryArchive(directory, maxBytes = 32 * 1024 * 1024) {
       }
       return { active, inactive };
     },
-    capture(scope, steps) {
+    capture(scope, steps, parents = []) {
       if (!UUID.test(scope || '')) throw new Error('无效历史缓存会话');
       const file = path.join(directory, scope + '.json');
       let previous = '', entries = {}, ruleOrigins = {};
@@ -97,12 +117,22 @@ function createHistoryArchive(directory, maxBytes = 32 * 1024 * 1024) {
       }
       // A transient partial/native snapshot must not erase the only full copy.
       // Retained entries are usable only after matching the current anchor.
-      const next = { ...entries }, cleared = new Map();
+      const next = { ...entries }, cleared = new Map(), sources = new Map();
       for (const [index, step] of steps.entries()) {
         const identity = anchor(step);
         if (!identity) continue;
         if (step.status === 'CORTEX_STEP_STATUS_CLEARED') {
-          const stored = entries[index];
+          let stored = entries[index];
+          // A new branch may already contain CLEARED steps. Only transfer
+          // records whose immutable native origin is identical in both views.
+          if (stored?.anchor !== identity) {
+            for (const parent of parents) {
+              if (index > parent.end) continue;
+              if (!sources.has(parent.scope)) sources.set(parent.scope, readSource(parent.scope)?.entries);
+              const candidate = sources.get(parent.scope)?.[index];
+              if (candidate?.anchor === identity) { stored = candidate; break; }
+            }
+          }
           if (!stored || stored.anchor !== identity || !Array.isArray(stored.records) ||
               stored.hash !== digest(JSON.stringify(stored.records)) ||
               stored.records.some(row => !row || row.step !== index || typeof row.kind !== 'string')) continue;
@@ -125,4 +155,4 @@ function createHistoryArchive(directory, maxBytes = 32 * 1024 * 1024) {
   };
 }
 
-module.exports = { createHistoryArchive };
+module.exports = { createHistoryArchive, anchor };

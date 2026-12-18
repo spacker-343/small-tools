@@ -185,6 +185,42 @@ test('supports plain sidebar messages and keeps main and child identities separa
   w.close();
 });
 
+test('opening a Ctrl+E tab refreshes inherited Markdown and saves against the child view only', async () => {
+  const id = '11111111-1111-4111-8111-111111111111', side = '22222222-2222-4222-8222-222222222222';
+  const dom = new JSDOM('<main data-testid="conversation-view" data-cascade-id="' + id + '"></main>',
+    { url: 'https://127.0.0.1/c/' + id, pretendToBeVisual: true, runScripts: 'outside-only' });
+  const w = dom.window, log = [];
+  const setup = owner => {
+    const bubble = w.document.createElement('div'); bubble.dataset.stepIndex = '2';
+    bubble.__reactFiber$test = { memoizedProps: { step: { status: 3,
+      metadata: { sourceTrajectoryStepInfo: { stepIndex: 2, cascadeId: id } },
+      step: { case: 'plannerResponse', value: { response: 'original', messageId: 'same-id' } } } } };
+    owner.append(bubble); return bubble;
+  };
+  const main = setup(w.document.querySelector('main'));
+  w.agyChatEditor = { invoke: async data => {
+    log.push(data);
+    return { rules: [{ key: id + '/same-id', text: '**parent**' },
+      { key: side + '/same-id', text: data.action === 'save' ? data.request.text : '**snapshot**' }] };
+  } };
+  try {
+    w.eval(script);
+    const owner = w.document.createElement('aside'); owner.dataset.testid = 'side-question-tab-conversation';
+    owner.dataset.cascadeId = side; w.document.body.append(owner);
+    const child = setup(owner);
+    await new Promise(resolve => w.requestAnimationFrame(() => w.requestAnimationFrame(resolve)));
+    assert.ok(log.some(row => row.scopes?.includes(side)));
+    assert.equal(child.querySelector('strong').textContent, 'snapshot');
+    child.querySelector('button').click();
+    assert.equal(child.querySelector('textarea').value, '**snapshot**');
+    child.querySelector('textarea').value = '**child**';
+    await child.querySelector('.agy-edit-dialog button').onclick();
+    assert.equal(log.at(-1).request.viewCascadeId, side);
+    assert.equal(child.querySelector('strong').textContent, 'child');
+    assert.equal(main.querySelector('strong').textContent, 'parent');
+  } finally { w.dispatchEvent(new w.Event('pagehide')); w.close(); }
+});
+
 test('edits a completed native reply without messageId using its content identity', async () => {
   const id = '11111111-1111-4111-8111-111111111111', contentId = 'native-content-a';
   const dom = new JSDOM('<div data-testid="conversation-view" data-cascade-id="' + id + '"><div data-step-index="3">native reply</div></div>',

@@ -12,7 +12,7 @@ export function findResponse(element, index) {
       if (messageId && value.step.value?.response &&
           [3, 5].includes(value.status) && value.metadata?.sourceTrajectoryStepInfo?.stepIndex === index) {
         const source = value.metadata.sourceTrajectoryStepInfo;
-        const view = element.closest('[data-testid="conversation-view"], [data-testid="subagent-tab-conversation"], [data-testid="side-question-tab-conversation"]');
+        const view = element.closest('[data-testid="conversation-view"][data-cascade-id], [data-testid="subagent-tab-conversation"][data-cascade-id], [data-testid="side-question-tab-conversation"][data-cascade-id]');
         const route = /^\/c\/([0-9a-f-]{36})/.exec(element.ownerDocument.defaultView.location.pathname)?.[1];
         const aliases = responseIds(value.step.value, value.metadata);
         return { index, messageId, original: value.step.value.response,
@@ -36,7 +36,7 @@ export function findResponse(element, index) {
   let bridge; try { bridge = window.agyChatEditor || window.parent.agyChatEditor; } catch { return; }
   if (!bridge || window.__agyLiveEditorLoaded) return;
   window.__agyLiveEditorLoaded = true;
-  let active = true, rules = [], scheduled = false, frameId, lastProgress;
+  let active = true, rules = [], scheduled = false, frameId, lastProgress, lastViews, requestNumber = 0;
   // Hot migration from v1: preserve the draft and remove only its own editor nodes.
   const drafts = [];
   for (const old of document.querySelectorAll('.agy-edit-dialog')) {
@@ -141,7 +141,7 @@ export function findResponse(element, index) {
         const current = bubble.isConnected && findResponse(bubble, index);
         if (current?.messageId !== identity.messageId || current.original !== identity.original || keyOf(current) !== keyOf(identity)) throw new Error('会话或消息已变化，请重新编辑');
         const result = await bridge.invoke({ action: 'save', request: { ...identity, text: textarea.value } });
-        rules = result.rules; close(); scan();
+        requestNumber++; rules = result.rules; close(); scan();
       } catch (error) {
         const message = String(error.message || error).replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/, '');
         info.textContent = '保存失败：' + (message.length > 100 ? message.slice(0, 100) + '…' : message);
@@ -168,9 +168,14 @@ export function findResponse(element, index) {
   }
   const observer = new MutationObserver(() => {
     if (scheduled || !active) return; scheduled = true;
-    frameId = requestAnimationFrame(() => { scheduled = false; if (active) scan(); });
+    frameId = requestAnimationFrame(() => {
+      scheduled = false;
+      if (!active) return;
+      if (viewIds().join() !== lastViews) void refresh();
+      scan();
+    });
   });
-  observer.observe(document.body, { childList: true, subtree: true });
+  observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-cascade-id'] });
   const setUpdateLocked = locked => {
     if (locked) document.documentElement.dataset.agyUpdateLocked = '1';
     else delete document.documentElement.dataset.agyUpdateLocked;
@@ -182,9 +187,18 @@ export function findResponse(element, index) {
     }
   };
   document.addEventListener('click', blockUpdateClick, true);
+  function viewIds() {
+    const scopes = new Set([...document.querySelectorAll('[data-testid="conversation-view"][data-cascade-id], [data-testid="side-question-tab-conversation"][data-cascade-id]')]
+      .map(view => view.dataset.cascadeId));
+    const route = /^\/c\/([0-9a-f-]{36})/i.exec(window.location.pathname);
+    if (route) scopes.add(route[1]);
+    return [...scopes];
+  }
   async function refresh() {
+    const request = ++requestNumber;
     try {
-      const result = await bridge.invoke({ action: 'list' }); if (!active) return;
+      const scopes = viewIds(); lastViews = scopes.join();
+      const result = await bridge.invoke({ action: 'list', scopes }); if (!active || request !== requestNumber) return;
       setUpdateLocked(typeof result.updateLocked === 'boolean' ? result.updateLocked : true);
       lastProgress = result.last;
       if (document.querySelector('.agy-edit-dialog')) renderHistoryProgress(lastProgress);

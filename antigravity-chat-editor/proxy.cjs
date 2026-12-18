@@ -72,7 +72,7 @@ function rewriteRequest(body, rules) {
   return { changed, evidence };
 }
 
-function createProxy({ upstream, getRules, onEvidence, summaryCacheFile, summaryReceiptFile, loadCheckpointSteps,
+function createProxy({ upstream, getRules, prepareScope, onEvidence, summaryCacheFile, summaryReceiptFile, loadCheckpointSteps,
   summaryEngine = createSummaryEngine({ upstream, cacheFile: summaryCacheFile, receiptFile: summaryReceiptFile, onProgress: onEvidence }),
   getRulesForRequest = async (_body, rules) => rules }) {
   const target = new URL(upstream);
@@ -103,16 +103,17 @@ function createProxy({ upstream, getRules, onEvidence, summaryCacheFile, summary
       delete headers.connection; delete headers['transfer-encoding'];
       try {
         const kind = routeKind(incoming.url, getRules().length > 0);
-        if (kind === 'generation' && (getRules().length || loadCheckpointSteps)) {
+        if (kind === 'generation' && (getRules().length || prepareScope || loadCheckpointSteps)) {
           const encoding = headers['content-encoding']; let decoded = body, json;
           try {
             if (encoding === 'gzip') decoded = zlib.gunzipSync(body, { maxOutputLength: 32 * 1024 * 1024 });
             else if (encoding && encoding !== 'identity') throw new Error('不支持此请求压缩格式，已阻止发送');
             json = JSON.parse(decoded.toString('utf8'));
-          } catch (error) { if (getRules().length) throw error; /* A best-effort checkpoint lookup must not break unrelated traffic. */ }
+          } catch (error) { if (getRules().length || prepareScope) throw error; /* Best-effort checkpoint lookup. */ }
           if (json !== undefined) {
-            if (getRules().length) scope = requestIdentity(json, true);
+            if (getRules().length || prepareScope) scope = requestIdentity(json, true);
             else { try { scope = requestIdentity(json, true); } catch { /* Unrecognized traffic stays unchanged without edit rules. */ } }
+            if (scope && prepareScope) await prepareScope(scope);
             // A save can finish while native history or a remote summary is pending.
             // Re-plan against untouched input before applying any replacements.
             const revision = rules => hash(JSON.stringify(rules.filter(rule => rule.cascadeId === scope)));
