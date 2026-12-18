@@ -203,6 +203,16 @@ function createSummaryEngine({ upstream, cacheFile, receiptFile, generateText = 
     }, signal);
   }
   return {
+    // Read-only UI lookup. Never kick off a generation just to open the panel.
+    preview(plan) {
+      const prefixHash = digest(JSON.stringify(plan.records));
+      return Object.values(cache).filter(entry => entry?.complete && entry.scope === plan.scope &&
+        entry.checkpoint === plan.checkpoint && entry.historyStart === plan.historyStart &&
+        entry.coveredEnd === plan.coveredEnd && entry.prefixHash === prefixHash &&
+        entry.edits?.length === plan.edits.length && entry.edits.every(old => plan.edits.some(edit =>
+          old.key === edit.key && old.messageId === edit.messageId && old.text === edit.text)))
+        .sort((a, b) => b.at - a.at)[0]?.summary;
+    },
     async rebuild(plan, { body, headers, signal }) {
       checkAbort(signal);
       const legacyKey = digest(plan.fingerprint + '\n' + body.model);

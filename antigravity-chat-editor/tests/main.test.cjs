@@ -44,8 +44,12 @@ test('accepts a live /c/id chat, persists an edit, and never quits the app', asy
     require: name => name === 'electron' ? electron : name === 'node:https' ? fakeHTTPS : name === './branches.cjs' ? {
       createBranches: options => require('../branches.cjs').createBranches({ ...options,
         lineage: async (_, scope) => scope === CHILD ? [{ scope: ID, end: 0, atUs: (Date.now() + 1000) * 1000 }] : [] }),
+    } : name === './summary-edits.cjs' ? {
+      ...require('../summary-edits.cjs'),
+      createSummaryEdits: directory => require('../summary-edits.cjs').createSummaryEdits(directory, async () => []),
     } : name === './proxy.cjs' ? {
-      createProxy: () => ({ once() {}, listen(_port, _host, callback) { callback(); }, address: () => ({ port: 23456 }), close() {} }),
+      createProxy: () => ({ editorSummaryEngine: { preview: () => 'summary without old reply' },
+        once() {}, listen(_port, _host, callback) { callback(); }, address: () => ({ port: 23456 }), close() {} }),
     } : name.startsWith('./') ? require(path.join(__dirname, '..', name)) : require(name) });
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../main.cjs'), 'utf8'), context);
   let runtime;
@@ -121,6 +125,23 @@ test('accepts a live /c/id chat, persists an edit, and never quits the app', asy
     await assert.rejects(handler(event, { action: 'save', request: { index: 1, cascadeId: ID,
       messageId: 'content:native-content-a', original: 'native reply without messageId', text: 'must not persist' } }), /原生消息来源/);
     steps[1].metadata.sourceTrajectoryStepInfo = source;
+    const readSummary = () => handler(event, { action: 'summary-read', scope: ID });
+    assert.equal((await readSummary()).empty, true);
+    steps.push({ status: 'CORTEX_STEP_STATUS_DONE', metadata: { createdAt: 'at',
+      sourceTrajectoryStepInfo: { cascadeId: ID, trajectoryId: ID, stepIndex: 2 } },
+      checkpoint: { sessionSummary: 'native summary', includedStepIndexEnd: 2 } });
+    const current = await readSummary();
+    assert.match(current.ledger, /edited native reply/);
+    assert.equal(current.text, 'summary without old reply');
+    const change = { action: 'summary-save', scope: ID, revision: current.revision, text: 'my handoff' };
+    await assert.rejects(handler(bad, change), /禁止/);
+    assert.equal((await handler(event, change)).ok, true);
+    const manual = await readSummary();
+    assert.equal(manual.text, 'my handoff'); assert.equal(manual.native, 'native summary');
+    await assert.rejects(handler(event, change), /已变化/);
+    await handler(event, { action: 'summary-reset', scope: ID, revision: manual.revision });
+    assert.equal((await readSummary()).text, current.text);
+    steps.pop();
     assert.equal(quit, false);
     // The native endpoint can return >32 MiB even though the edited reply is tiny.
     for (let index = 0; index < 34; index++) steps.push({ type: 'tool', payload: 'x'.repeat(1024 * 1024) });

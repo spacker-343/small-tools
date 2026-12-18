@@ -3,7 +3,7 @@ const http = require('node:http');
 const https = require('node:https');
 const zlib = require('node:zlib');
 const crypto = require('node:crypto');
-const { applyRebuiltSummary, clearTextCache } = require('./history.cjs');
+const { applyRebuiltSummary, clearTextCache, composeNarrative } = require('./history.cjs');
 const { createSummaryEngine } = require('./summary.cjs');
 const { createCheckpointRetention } = require('./compression.cjs');
 const hash = value => crypto.createHash('sha256').update(value).digest('hex');
@@ -73,6 +73,7 @@ function rewriteRequest(body, rules) {
 }
 
 function createProxy({ upstream, getRules, prepareScope, onEvidence, summaryCacheFile, summaryReceiptFile, loadCheckpointSteps,
+  summaryRevision = () => '', hasManual = () => false,
   summaryEngine = createSummaryEngine({ upstream, cacheFile: summaryCacheFile, receiptFile: summaryReceiptFile, onProgress: onEvidence }),
   getRulesForRequest = async (_body, rules) => rules }) {
   const target = new URL(upstream);
@@ -81,7 +82,7 @@ function createProxy({ upstream, getRules, prepareScope, onEvidence, summaryCach
   // Release the full trajectory before a potentially long summary rebuild.
   async function preparePlan(scope, json) {
     const snapshot = getRules();
-    const prepared = snapshot.length ? await getRulesForRequest(json, snapshot) : [];
+    const prepared = snapshot.length || hasManual(scope) ? await getRulesForRequest(json, snapshot) : [];
     const { currentSteps, ...plan } = Array.isArray(prepared) ? { rules: prepared } : prepared;
     const retention = await prepareRetention(scope, json, currentSteps);
     return { plan, retention };
@@ -102,21 +103,21 @@ function createProxy({ upstream, getRules, prepareScope, onEvidence, summaryCach
       const headers = { ...incoming.headers, host: target.host };
       delete headers.connection; delete headers['transfer-encoding'];
       try {
-        const kind = routeKind(incoming.url, getRules().length > 0);
-        if (kind === 'generation' && (getRules().length || prepareScope || loadCheckpointSteps)) {
+        const kind = routeKind(incoming.url, getRules().length > 0 || hasManual());
+        if (kind === 'generation' && (getRules().length || prepareScope || loadCheckpointSteps || hasManual())) {
           const encoding = headers['content-encoding']; let decoded = body, json;
           try {
             if (encoding === 'gzip') decoded = zlib.gunzipSync(body, { maxOutputLength: 32 * 1024 * 1024 });
             else if (encoding && encoding !== 'identity') throw new Error('不支持此请求压缩格式，已阻止发送');
             json = JSON.parse(decoded.toString('utf8'));
-          } catch (error) { if (getRules().length || prepareScope) throw error; /* Best-effort checkpoint lookup. */ }
+          } catch (error) { if (getRules().length || prepareScope || hasManual()) throw error; /* Best-effort checkpoint lookup. */ }
           if (json !== undefined) {
-            if (getRules().length || prepareScope) scope = requestIdentity(json, true);
+            if (getRules().length || prepareScope || hasManual()) scope = requestIdentity(json, true);
             else { try { scope = requestIdentity(json, true); } catch { /* Unrecognized traffic stays unchanged without edit rules. */ } }
             if (scope && prepareScope) await prepareScope(scope);
             // A save can finish while native history or a remote summary is pending.
             // Re-plan against untouched input before applying any replacements.
-            const revision = rules => hash(JSON.stringify(rules.filter(rule => rule.cascadeId === scope)));
+            const revision = rules => hash(JSON.stringify([summaryRevision(scope), rules.filter(rule => rule.cascadeId === scope)]));
             let plan, retention, rebuilt;
             for (let attempt = 0; ; attempt++) {
               if (attempt >= 3) throw new Error('同一会话的编辑持续变化，已阻止发送旧内容，请重试');
@@ -124,7 +125,9 @@ function createProxy({ upstream, getRules, prepareScope, onEvidence, summaryCach
               ({ plan, retention } = await preparePlan(scope, json));
               if (before !== revision(getRules())) continue;
               if (plan.compaction) {
-                rebuilt = await summaryEngine.rebuild(plan.compaction, { body: json, headers, signal: controller.signal });
+                const cp = plan.compaction;
+                rebuilt = cp.manualText && cp.delta !== null ? { summary: '', cached: true, incremental: true } :
+                  await summaryEngine.rebuild(cp, { body: json, headers, signal: controller.signal });
                 if (before !== revision(getRules())) continue;
               }
               break;
@@ -133,8 +136,9 @@ function createProxy({ upstream, getRules, prepareScope, onEvidence, summaryCach
             if (controller.signal.aborted) return;
             let summaryChanged = false;
             if (plan.compaction) {
+              const narrative = composeNarrative(plan.compaction, rebuilt.summary);
               const summary = retention && retention.checkpoint === plan.compaction.checkpoint
-                ? retention.enrich(rebuilt.summary) : rebuilt.summary;
+                ? retention.enrich(narrative, true) : narrative;
               evidence.push(...applyRebuiltSummary(json, plan.compaction, summary)
                 .map(item => ({ ...item, cached: rebuilt.cached, segmentCacheHits: rebuilt.cacheHits || 0,
                   ...(rebuilt.sourceModel ? { summarySourceModel: rebuilt.sourceModel } : {}),

@@ -13,6 +13,7 @@ const { createBranches } = require('./branches.cjs');
 const { createTrajectoryReader } = require('./trajectory.cjs');
 const { selectCheckpointStep } = require('./compression.cjs');
 const { createReceipts } = require('./receipts.cjs');
+const { createSummaryEdits, summaryView } = require('./summary-edits.cjs');
 const LOCAL = path.join(__dirname, '.local');
 const EDITS = path.join(LOCAL, 'edits.json');
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -36,6 +37,19 @@ function start(languageServer) {
   const recordReceipt = createReceipts(LOCAL);
   const historyArchive = createHistoryArchive(path.join(LOCAL, 'history-archive'));
   const branches = createBranches({ directory: LOCAL, archive: historyArchive, getSteps, localRules: () => rules });
+  const summaries = createSummaryEdits(LOCAL);
+  async function prepareScope(scope) {
+    await branches.ensure(scope);
+    await summaries.prepare(scope);
+  }
+  function planFor(scope, steps, active, body) {
+    const manual = summaries.current(scope, steps);
+    if (!active.length && !manual) return { rules: [], currentSteps: steps };
+    const applicable = historyArchive.partitionRules(scope, steps, active);
+    const plan = buildEditPlan(steps, applicable.active, body, historyArchive.capture(scope, steps), manual);
+    plan.inactive = applicable.inactive.map(rule => ({ key: rule.key, state: 'outside-current-history' }));
+    return { ...plan, currentSteps: steps };
+  }
   function trusted(frame) {
     try { return new URL(frame.url).origin === new URL(languageServer.getLsBaseUrl()).origin; } catch { return false; }
   }
@@ -86,7 +100,8 @@ function start(languageServer) {
       if (!original || new URL(original).protocol !== 'https:') throw new Error('无法确认原始模型服务地址');
       upstream = original;
       if (!relay) {
-        relay = createProxy({ upstream, getRules: branches.effective, prepareScope: branches.ensure,
+        relay = createProxy({ upstream, getRules: branches.effective, prepareScope,
+          summaryRevision: summaries.revision, hasManual: summaries.has,
           summaryCacheFile: path.join(LOCAL, 'summary-cache.json'),
           summaryReceiptFile: path.join(LOCAL, 'forward-history.json'),
           loadCheckpointSteps: async cascadeId => {
@@ -97,12 +112,9 @@ function start(languageServer) {
           getRulesForRequest: async (body, snapshot) => {
           const cascadeId = body.request?.labels?.cascade_id || /^agent\/([0-9a-f-]{36})\//i.exec(body.requestId || '')?.[1];
           const active = snapshot.filter(rule => rule.cascadeId === cascadeId);
-          if (!active.length) return [];
+          if (!cascadeId || (!active.length && !summaries.has(cascadeId))) return [];
           const currentSteps = await getSteps(cascadeId);
-          const applicable = historyArchive.partitionRules(cascadeId, currentSteps, active);
-          const plan = buildEditPlan(currentSteps, applicable.active, body, historyArchive.capture(cascadeId, currentSteps));
-          plan.inactive = applicable.inactive.map(rule => ({ key: rule.key, state: 'outside-current-history' }));
-          return { ...plan, currentSteps };
+          return planFor(cascadeId, currentSteps, active, body);
         }, onEvidence: value => {
           if (value.state === 'forwarded' && !value.evidence?.length) return;
           last = value;
@@ -167,10 +179,37 @@ function start(languageServer) {
       return { ok: true, rule: input.text === input.original ? null : rule, rules: branches.effective() };
     } finally { saving = false; }
   }
+  async function editSummary(data) {
+    const scope = data.scope;
+    if (!UUID.test(scope || '')) throw new Error('无效摘要会话');
+    const write = data.action !== 'summary-read';
+    if (write && saving) throw new Error('上一条修改正在保存');
+    if (write) saving = true;
+    try {
+      await activate(); await prepareScope(scope);
+      const steps = await getSteps(scope);
+      const index = steps.findLastIndex(step => step.status === 'CORTEX_STEP_STATUS_DONE' && step.checkpoint?.sessionSummary);
+      if (index < 0) {
+        if (write) throw new Error('会话已经回退，未保存');
+        return { scope, empty: true };
+      }
+      const native = steps[index].checkpoint.sessionSummary;
+      const body = { request: { contents: [{ role: 'user', parts: [{ text: '<CONTEXT_SUMMARY>' + native + '</CONTEXT_SUMMARY>' }] }] } };
+      const active = branches.effective().filter(rule => rule.cascadeId === scope);
+      const plan = planFor(scope, steps, active, body);
+      const view = summaryView(scope, steps, index, plan, relay.editorSummaryEngine);
+      if (!write) return view;
+      if (view.revision !== data.revision) throw new Error('摘要或历史编辑已变化，请重新打开核对，草稿尚未保存');
+      if (data.action === 'summary-save' && typeof data.text !== 'string') throw new Error('摘要正文无效');
+      summaries.save(scope, steps, index, data.action === 'summary-reset' ? null : data.text);
+      return { ok: true };
+    } finally { if (write) saving = false; }
+  }
   ipcMain.removeHandler(CHANNEL);
   ipcMain.handle(CHANNEL, async (event, data) => {
     if (!trusted(event.senderFrame) || !trusted(event.sender.mainFrame)) throw new Error('禁止在非 Antigravity 页面调用');
     if (data?.action === 'save') return save(data.request);
+    if (['summary-read', 'summary-save', 'summary-reset'].includes(data?.action)) return editSummary(data);
     if (data?.action === 'list') {
       await activate();
       const scopes = new Set(Array.isArray(data.scopes) ? data.scopes.filter(id => UUID.test(id)) : []);

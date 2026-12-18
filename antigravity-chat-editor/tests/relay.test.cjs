@@ -22,6 +22,33 @@ function fakeUpstream(t, captured) {
 }
 async function listen(server) { await new Promise(resolve => server.listen(0, '127.0.0.1', resolve)); return 'http://127.0.0.1:' + server.address().port; }
 
+test('a summary-only save during preparation rechecks the revision and forwards the exact new text on both models', async t => {
+  const captured = [], receipts = [];
+  fakeUpstream(t, captured);
+  let revision = 'first', attempts = 0;
+  const server = createProxy({ upstream: 'https://example.com', getRules: () => [], hasManual: () => true,
+    summaryRevision: () => revision, onEvidence: value => receipts.push(value),
+    getRulesForRequest: async () => {
+      const text = revision;
+      if (++attempts === 1) revision = '**changed**\n保留正文';
+      return { rules: [], compaction: { checkpoint: 1, originalSummary: 'STALE', manualText: text, delta: '', edits: [] } };
+    },
+    summaryEngine: { rebuild: () => { throw new Error('unexpected generation'); } } });
+  try {
+    const url = await listen(server);
+    for (const model of ['one', 'two']) {
+      const body = { model, request: { labels: { cascade_id: ID }, contents: [
+        { role: 'user', parts: [{ text: '<CONTEXT_SUMMARY>STALE</CONTEXT_SUMMARY>' }] }] } };
+      const response = await fetch(url + '/v1internal:generateContent', { method: 'POST', body: JSON.stringify(body) });
+      await response.text(); assert.equal(response.status, 200);
+      assert.equal(captured.at(-1).request.contents[0].parts[0].text, '<CONTEXT_SUMMARY>' + revision + '</CONTEXT_SUMMARY>');
+      assert.equal(receipts.at(-1).evidence[0].newHash, require('../proxy.cjs').hash(revision));
+      assert.equal(receipts.at(-1).evidence.at(-1).state, 'outbound-verified');
+    }
+    assert.equal(attempts, 3);
+  } finally { await new Promise(resolve => server.close(resolve)); }
+});
+
 test('native background generation without matching rules is forwarded byte for byte', async t => {
   const captured = []; fakeUpstream(t, captured);
   const body = { requestId: 'native-background-check', request: { contents: [{ role: 'user', parts: [{ text: 'native check' }] }] } };
