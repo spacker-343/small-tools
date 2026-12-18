@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { digest } = require('./history.cjs');
-const { compactDelta, LOCAL_LIMIT } = require('./summary-delta.cjs');
+const { compactDelta, compactMapInput, LOCAL_LIMIT } = require('./summary-delta.cjs');
 const { sharedTask, createPool, segments, legacySegments, recoverySlices, createNodeCache, checkAbort } = require('./summary-jobs.cjs');
 
 const INSTRUCTIONS = `Create a factual conversation handoff summary from the supplied corrected history.
@@ -216,9 +216,11 @@ function createSummaryEngine({ upstream, cacheFile, receiptFile, generateText = 
         checkAbort(workSignal);
         // Check the longest candidate first, including complete v2 model-specific entries.
         // A regenerated native wrapper or a model switch does not change corrected history.
+        const canBorrow = entry => share && !entry.crossModelDenied && !rejectedCheckpoints.has(checkpointKey(entry)) &&
+          entry.complete === true && entry.model && entry.edits?.length && plan.inherited?.some(item => item.scopes.includes(entry.scope));
         const prefix = plan.scope && Object.values(cache).filter(entry => entry?.complete && typeof entry.summary === 'string' && entry.summary.trim() &&
           (entry.model === body.model || (share && !entry.crossModelDenied && !rejectedCheckpoints.has(checkpointKey(entry)))) &&
-          entry.scope === plan.scope && entry.historyStart === plan.historyStart &&
+          (entry.scope === plan.scope || canBorrow(entry)) && entry.historyStart === plan.historyStart &&
           Number.isInteger(entry.coveredEnd) && entry.coveredEnd <= plan.coveredEnd)
           .sort((a, b) => b.coveredEnd - a.coveredEnd || b.at - a.at).find(entry => {
             const full = entry.coveredEnd === plan.coveredEnd;
@@ -228,12 +230,18 @@ function createSummaryEngine({ upstream, cacheFile, receiptFile, generateText = 
             const edits = full ? plan.edits : plan.edits?.filter(edit => plan.records.some(row =>
               row.step < entry.coveredEnd && row.kind === 'assistant' && row.messageId === edit.messageId && row.text === edit.text));
             return entry.edits.length === edits?.length && entry.edits.every(old => edits.some(edit =>
-              old?.key === edit.key && old?.messageId === edit.messageId && old?.text === edit.text));
+              old?.messageId === edit.messageId && old?.text === edit.text &&
+              (entry.scope === plan.scope ? old.key === edit.key :
+                old.key === entry.scope + '/' + edit.messageId && edit.key === plan.scope + '/' + edit.messageId &&
+                plan.inherited.some(item => item.key === edit.key && item.scopes.includes(entry.scope)))));
           });
-        if (prefix && prefix.coveredEnd === plan.coveredEnd) return { summary: prefix.summary, cached: true, ...(prefix.model && prefix.model !== body.model ? { sourceModel: prefix.model } : {}) };
-        function remember(summary) {
+        if (prefix && prefix.coveredEnd === plan.coveredEnd) {
+          if (prefix.scope !== plan.scope) remember(prefix.summary, prefix.model);
+          return { summary: prefix.summary, cached: true, ...(prefix.model && prefix.model !== body.model ? { sourceModel: prefix.model } : {}) };
+        }
+        function remember(summary, model = body.model) {
           checkAbort(workSignal);
-          cache[key] = { summary, at: Date.now(), complete: true, checkpoint: plan.checkpoint, model: body.model,
+          cache[key] = { summary, at: Date.now(), complete: true, checkpoint: plan.checkpoint, model,
             scope: plan.scope, historyStart: plan.historyStart, coveredEnd: plan.coveredEnd, edits: plan.edits, prefixHash, ...(rejectedCheckpoints.has(checkpoint) ? { crossModelDenied: true } : {}) };
           persist();
         }
@@ -254,8 +262,9 @@ function createSummaryEngine({ upstream, cacheFile, receiptFile, generateText = 
         }
         const seed = partial?.summary || (prefix ? prefix.summary + '\n\nPreviously edited assistant messages:\n' +
           (prefix.edits || []).map(edit => edit.text).join('\n\n') : '');
+        const packed = !partial && delta === null && compactMapInput(remaining, weights, chunkLimit);
         const parts = partial ? legacySegments(remaining, legacyParts, partial.completedChunks) :
-          delta !== null ? [] : segments(remaining, chunkLimit, weights);
+          delta !== null ? [] : segments(packed?.rows || remaining, chunkLimit, packed?.weights || weights);
         let completed = 0, cacheHits = 0, recoveries = 0, lastProgress;
         const progress = phase => {
           lastProgress = { state: 'summary-building', scope: plan.scope, checkpoint: plan.checkpoint,

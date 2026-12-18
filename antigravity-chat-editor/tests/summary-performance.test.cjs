@@ -15,6 +15,73 @@ function plan(records, scope = 'scope-a') {
 }
 const records = count => Array.from({ length: count }, (_, index) => ({ step: index * 32, kind: 'assistant', text: 'RECORD_' + index }));
 
+test('only a verified inherited edit can use its source prefix, including after a model switch', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-prefix-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const cacheFile = path.join(dir, 'summary.json');
+  const old = { key: 'root/a', messageId: 'a', text: 'corrected' };
+  const first = [{ step: 0, kind: 'assistant', edited: true, messageId: 'a', text: old.text }];
+  const entry = { scope: 'root', model: 'other', at: Date.now(), summary: 'Verified parent', checkpoint: 1,
+    historyStart: 0, coveredEnd: 1, complete: true, prefixHash: hash(JSON.stringify(first)), edits: [old] };
+  const input = { ...plan([...first, { step: 2, kind: 'user', query: 'new question' }], 'child'),
+    edits: [{ ...old, key: 'child/a' }], inherited: [{ key: 'child/a', scopes: ['root'] }] };
+  let calls = 0;
+  const run = async (request, parent = entry) => {
+    fs.writeFileSync(cacheFile, JSON.stringify({ parent }));
+    return createSummaryEngine({ upstream: 'https://example.com', cacheFile,
+      generateText: async () => { calls++; return 'new generation'; } }).rebuild(request, context);
+  };
+  const result = await run(input);
+  assert.equal(result.incremental, true);
+  assert.match(result.summary, /Verified parent.*new question/s);
+  const exact = await run({ ...input, records: first, coveredEnd: 1, checkpoint: 1 });
+  assert.equal(exact.cached, true);
+  assert.equal(calls, 0);
+  assert.ok(Object.values(JSON.parse(fs.readFileSync(cacheFile))).some(e => e.scope === 'child' && e.edits[0].key === 'child/a'));
+  for (const [request, cache] of [
+    [{ ...input, inherited: undefined }, entry],
+    [input, { ...entry, scope: 'unrelated' }],
+    [input, { ...entry, edits: [{ ...old, text: 'stale' }] }],
+    [input, { ...entry, prefixHash: 'stale' }],
+    [input, { ...entry, crossModelDenied: true }],
+    [input, { ...entry, complete: false }],
+    [{ ...input, edits: [{ ...old, key: 'child/a', text: 'branch override' }] }, entry],
+  ]) {
+    assert.equal((await run(request, cache)).summary, 'new generation');
+  }
+});
+
+test('a long cold rebuild reduces tool logs before mapping and retains failures, skills and unfinished work', async () => {
+  const prompts = [];
+  const rows = [{ step: 0, kind: 'user', query: 'PRESERVE_USER' }];
+  const tool = (data, status = 'DONE') => rows.push({ step: rows.length, kind: 'tool-result',
+    type: 'CORTEX_STEP_TYPE_RUN_COMMAND', status: 'CORTEX_STEP_STATUS_' + status, data });
+  for (let i = 0; i < 300; i++) tool('HUGE_OLD_RESULT' + 'x'.repeat(5900));
+  tool('FAILED_STEP', 'ERROR'); tool('STOPPED_STEP', 'CANCELED');
+  tool('Error: missing input'); tool('command failed while running'); tool('Exited with code 2');
+  tool('Permission denied'); tool('No such file or directory'); tool('unrecognized diagnostic');
+  tool('{"status":"cancelled","detail":"CANCELLED_PAYLOAD"}');
+  tool('{"status":"failed","detail":"FAILED_PAYLOAD"}');
+  tool('{"exitCode":17,"message":"NONZERO"}'); tool('workflow/SKILL.md');
+  rows.push({ step: rows.length, kind: 'assistant', messageId: 'a', text: 'EDITED_REPLY', edited: true });
+  rows.push({ step: rows.length, kind: 'tool-call', data: 'LAST_CALL' }); tool('LAST_RESULT');
+  const p = { ...plan(rows), segmentWeights: rows.map(row => JSON.stringify(row).length + 1),
+    edits: [{ key: 'scope-a/a', messageId: 'a', text: 'EDITED_REPLY' }] };
+  const before = hash(JSON.stringify(p));
+  const engine = createSummaryEngine({ upstream: 'https://example.com',
+    generateText: async (_u, _b, _h, prompt) => { prompts.push(prompt); return 'SUMMARY'; } });
+  const result = await engine.rebuild(p, context);
+  assert.equal(result.segments, 1); assert.equal(prompts.length, 1);
+  assert.match(prompts[0], /PRESERVE_USER.*tool-counts.*FAILED_STEP.*STOPPED_STEP.*NONZERO.*SKILL\.md.*EDITED_REPLY.*LAST_CALL.*LAST_RESULT/s);
+  assert.doesNotMatch(prompts[0], /HUGE_OLD_RESULT/);
+  assert.match(prompts[0], /Error: missing input.*command failed while running.*Exited with code 2/s);
+  assert.match(prompts[0], /Permission denied.*No such file or directory.*unrecognized diagnostic/s);
+  assert.match(prompts[0], /CANCELLED_PAYLOAD.*FAILED_PAYLOAD/s);
+  assert.equal(hash(JSON.stringify(p)), before);
+  assert.equal((await engine.rebuild(p, context)).cached, true);
+  assert.equal(prompts.length, 1);
+});
+
 test('parallel map work is globally bounded and the merge input remains chronological', async () => {
   let active = 0, peak = 0; const mergeInputs = [];
   const engine = createSummaryEngine({ upstream: 'https://example.com', concurrency: 3,
