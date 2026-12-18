@@ -12,7 +12,7 @@ const LOGS_FOOTER = '\n\n# Conversation Logs\nStart with the compact transcript;
 function checkpointContext(cp) {
   return {
     capturedUserRequests: cp.capturedUserRequests?.map(request => ({ text: request.text,
-      media: request.media?.map(media => ({ mimeType: media.mimeType, uri: media.uri })) })),
+      media: request.media?.map(({ mimeType, uri, displayName }) => ({ mimeType, uri, displayName })) })),
     artifactSnapshots: cp.artifactSnapshots,
     subagentSnapshots: cp.subagentSnapshots,
     totalSubagentCount: cp.totalSubagentCount,
@@ -20,20 +20,29 @@ function checkpointContext(cp) {
   };
 }
 
-function requestSection(requests) {
-  if (!Array.isArray(requests) || !requests.length) return null;
-  const items = [];
+function consumeRequests(text, offset, requests) {
+  if (!Array.isArray(requests) || !requests.length || !text.startsWith(REQUEST_HEADER, offset)) return -1;
+  offset += REQUEST_HEADER.length;
   for (const [index, request] of requests.entries()) {
-    if (!request || (request.text !== undefined && typeof request.text !== 'string')) return null;
-    let item = `${index + 1}.` + (request.text ? ' ' + request.text : '');
-    if (request.media !== undefined && !Array.isArray(request.media)) return null;
+    if (!request || (request.text !== undefined && typeof request.text !== 'string')) return -1;
+    const item = (index ? '\n' : '') + `${index + 1}.` + (request.text ? ' ' + request.text : '');
+    if (!text.startsWith(item, offset)) return -1;
+    offset += item.length;
+    if (request.media !== undefined && !Array.isArray(request.media)) return -1;
     for (const media of request.media || []) {
-      if (typeof media?.mimeType !== 'string' || !media.mimeType || typeof media.uri !== 'string' || !media.uri) return null;
-      item += `\n  - [Attachment: ${media.mimeType} (${media.uri})]`;
+      if (typeof media?.mimeType !== 'string' || !media.mimeType || typeof media.uri !== 'string' || !media.uri) return -1;
+      const normal = `\n  - [Attachment: ${media.mimeType} (${media.uri})]`;
+      if (text.startsWith(normal, offset)) { offset += normal.length; continue; }
+      // AGY can reference an uploaded file without including its bytes.
+      // Only consume the exact checkpoint metadata, never an arbitrary line.
+      if (media.displayName != null && typeof media.displayName !== 'string') return -1;
+      const name = media.displayName ? ', uploaded as ' + JSON.stringify(media.displayName) : '';
+      const omitted = `\n  - [Attachment omitted: ${media.mimeType} (${media.uri}${name}); read it from that path if needed]`;
+      if (!text.startsWith(omitted, offset)) return -1;
+      offset += omitted.length;
     }
-    items.push(item);
   }
-  return REQUEST_HEADER + items.join('\n') + '\n\n';
+  return text.startsWith('\n\n', offset) ? offset + 2 : -1;
 }
 
 // Match a fixed number of complete snapshot JSON objects. Never split on a
@@ -123,9 +132,8 @@ function summaryOccurrences(text, summary, stage = 'all', context = {}) {
     const timestamp = /^This summary was generated at \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\.\n\n/.exec(text.slice(start, end));
     if (timestamp) start += timestamp[0].length;
     if (text.startsWith('# User Requests\n', start)) {
-      const section = requestSection(context.capturedUserRequests);
-      if (!section || !text.startsWith(section, start)) return [];
-      start += section.length;
+      start = consumeRequests(text, start, context.capturedUserRequests);
+      if (start < 0 || start >= end) return [];
     }
   }
   const heading = '# Previous Session Summary:\n', headingAt = text.indexOf(heading, start);

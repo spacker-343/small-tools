@@ -82,6 +82,26 @@ test('supports multiple attachments with or without accompanying user text', () 
   }
 });
 
+test('mixed inline images and omitted ZIP attachments keep the native envelope and exact edited history', () => {
+  const x = sample({ subagents: false });
+  const zip = { mimeType: 'application/zip', uri: 'C:/work/upload (1).zip', displayName: '项目 版本.zip' };
+  x.cp.capturedUserRequests.push({ text: 'Next', media: [zip] });
+  const line = '3. Next\n  - [Attachment omitted: application/zip (C:/work/upload (1).zip, uploaded as "项目 版本.zip"); read it from that path if needed]';
+  const part = x.body.request.contents[0].parts[0];
+  part.text = part.text.replace('\n\n# Previous', '\n' + line + '\n\n# Previous');
+  const before = part.text;
+  for (const token of ['项目 版本.zip', 'application/zip', 'C:/work/upload (1).zip', 'read it from that path if needed']) {
+    part.text = before.replace(token, 'other');
+    assert.equal(buildEditPlan(x.steps, x.rules, x.body).compaction, undefined);
+  }
+  part.text = before;
+  const plan = buildEditPlan(x.steps, x.rules, x.body);
+  assert.equal(plan.compaction?.checkpoint, 1);
+  applyRebuiltSummary(x.body, plan.compaction, 'UPDATED_SUMMARY');
+  assert.ok(part.text.includes(line) && part.text.endsWith(x.tail));
+  assert.ok(part.text.includes('**EDITED_REPLY**') && !part.text.includes('COMPRESSED_ORIGINAL'));
+});
+
 test('rejects mismatched native attachments, artifacts, subagents and running task snapshots', () => {
   for (const change of [
     cp => { cp.capturedUserRequests[1].media[0].uri = 'C:/work/different.png'; },
