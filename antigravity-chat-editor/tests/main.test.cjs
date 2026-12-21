@@ -33,6 +33,11 @@ test('accepts a live /c/id chat, persists an edit, and never quits the app', asy
     };
     return request;
   } };
+  let base = 'https://127.0.0.1:12345', httpCalls = 0;
+  const fakeHTTP = { request(url, ...args) {
+    assert.ok(url.startsWith('http://127.0.0.1:12345/')); httpCalls++;
+    return fakeHTTPS.request(url, ...args);
+  } };
   const electron = { app: application, ipcMain: { removeHandler: key => handlers.delete(key), handle: (key, handler) => handlers.set(key, handler) },
     webContents: { getAllWebContents: () => [] }, webFrameMain: {} };
   const lockFile = path.join(directory, 'update_lock.json');
@@ -41,7 +46,7 @@ test('accepts a live /c/id chat, persists an edit, and never quits the app', asy
   process.env.AGY_UPDATE_GUARD_LOCK_FILE = lockFile;
   const module = { exports: {} };
   const context = vm.createContext({ module, exports: module.exports, __dirname: directory, process, console, Buffer, URL,
-    require: name => name === 'electron' ? electron : name === 'node:https' ? fakeHTTPS : name === './branches.cjs' ? {
+    require: name => name === 'electron' ? electron : name === 'node:http' ? fakeHTTP : name === 'node:https' ? fakeHTTPS : name === './branches.cjs' ? {
       createBranches: options => require('../branches.cjs').createBranches({ ...options,
         lineage: async (_, scope) => scope === CHILD ? [{ scope: ID, end: 0, atUs: (Date.now() + 1000) * 1000 }] : [] }),
     } : name === './summary-edits.cjs' ? {
@@ -54,7 +59,7 @@ test('accepts a live /c/id chat, persists an edit, and never quits the app', asy
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../main.cjs'), 'utf8'), context);
   let runtime;
   try {
-    runtime = module.exports.start({ getLsBaseUrl: () => 'https://127.0.0.1:12345', getLsPort: () => 12345,
+    runtime = module.exports.start({ getLsBaseUrl: () => base, getLsPort: () => 12345,
       getLsCsrfToken: () => 'test-token', getLsProcess: () => ({ pid: 42, spawnargs: ['server', '--cloud_code_endpoint', 'https://example.com'] }) });
     const handler = handlers.get('agy-chat-editor:invoke');
     const frame = { url: 'https://127.0.0.1:12345/c/' + ID };
@@ -65,7 +70,14 @@ test('accepts a live /c/id chat, persists an edit, and never quits the app', asy
     const result = await handler(event, { action: 'save', request: { index: 0, cascadeId: ID, viewCascadeId: ID,
       messageId: 'bot-a', original: 'original', text: 'edited' } });
     assert.equal(result.rules[0].text, 'edited'); assert.equal(quit, false);
+    assert.equal(httpCalls, 0);
+    base = 'http://example.com:12345';
+    await assert.rejects(runtime.activate(), /无效的本地/);
+    base = 'http://127.0.0.1:12345';
+    await assert.rejects(handler(event, { action: 'list' }), /禁止/);
+    frame.url = base + '/c/' + ID;
     const listed = await handler(event, { action: 'list' });
+    assert.ok(httpCalls > 0);
     assert.equal(listed.updateLocked, true);
     fs.writeFileSync(lockFile, JSON.stringify({ locked: false }));
     const listedUnlocked = await handler(event, { action: 'list' });

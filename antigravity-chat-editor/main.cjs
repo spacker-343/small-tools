@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { performance } = require('node:perf_hooks');
+const http = require('node:http');
 const https = require('node:https');
 const { createProxy } = require('./proxy.cjs');
 const { buildEditPlan, refreshRule } = require('./history.cjs');
@@ -54,7 +55,11 @@ function start(languageServer) {
     try { return new URL(frame.url).origin === new URL(languageServer.getLsBaseUrl()).origin; } catch { return false; }
   }
   const call = (method, data, signal) => new Promise((resolve, reject) => {
-    const request = https.request(languageServer.getLsBaseUrl() + '/exa.language_server_pb.LanguageServerService/' + method,
+    const base = new URL(languageServer.getLsBaseUrl());
+    if (!['127.0.0.1', '[::1]', 'localhost'].includes(base.hostname) || base.username || base.password ||
+        !['http:', 'https:'].includes(base.protocol)) throw new Error('无效的本地会话服务地址');
+    const transport = base.protocol === 'https:' ? https : http;
+    const request = transport.request(base.origin + '/exa.language_server_pb.LanguageServerService/' + method,
       { method: 'POST', signal, rejectUnauthorized: false, headers: { 'content-type': 'application/json', 'connect-protocol-version': '1',
         'x-codeium-csrf-token': languageServer.getLsCsrfToken() } }, response => {
         const chunks = []; let bytes = 0, failed = false;
