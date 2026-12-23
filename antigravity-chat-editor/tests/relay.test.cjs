@@ -171,6 +171,30 @@ test('a save during compaction re-plans gzip input and sends only the latest edi
   } finally { await new Promise(resolve => server.close(resolve)); }
 });
 
+test('unresolved archive gap displays the missing step without forwarding or exposing raw history', async t => {
+  const directory = require('node:fs').mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'agy-gap-'));
+  t.after(() => require('node:fs').rmSync(directory, { recursive: true, force: true }));
+  const captured = []; fakeUpstream(t, captured);
+  const { createReceipts } = require('../receipts.cjs');
+  const { historyRecords } = require('../history.cjs');
+  const server = createProxy({ upstream: 'https://example.com', getRules: () => [{ cascadeId: ID }],
+    onEvidence: createReceipts(directory), getRulesForRequest: async () => {
+      const steps = []; steps[548] = { status: 'CORTEX_STEP_STATUS_CLEARED' };
+      return historyRecords(steps, [], 548, 549);
+    } });
+  try {
+    const url = await listen(server);
+    const response = await fetch(url + '/v1internal:generateContent', { method: 'POST',
+      body: JSON.stringify({ requestId: 'agent/' + ID + '/turn', request: { text: 'PRIVATE' } }) });
+    assert.equal(response.status, 409); await response.text();
+    const [notice] = createReceipts(directory).noticesFor([ID]);
+    assert.equal(notice.code, 'EDIT_HISTORY_GAP');
+    assert.match(notice.title, /548/);
+    assert.doesNotMatch(JSON.stringify(notice), /PRIVATE|模型拒绝/);
+    assert.equal(captured.length, 0);
+  } finally { await new Promise(resolve => server.close(resolve)); }
+});
+
 test('continuous edits during preparation fail closed without forwarding', async t => {
   const captured = []; fakeUpstream(t, captured);
   let revision = 0;

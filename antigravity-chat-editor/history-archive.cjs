@@ -3,7 +3,23 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { stepRecords, digest } = require('./history.cjs');
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const INVALID = 'CORTEX_STEP_STATUS_INVALID';
 const terminal = new Set(['DONE', 'ERROR', 'CANCELED', 'INTERRUPTED', 'HALTED'].map(value => 'CORTEX_STEP_STATUS_' + value));
+
+function archivedStep(step, index, identity) {
+  // INVALID contributes no summary rows, but we still need its identity
+  // after retention. An absent archive entry means something different.
+  const records = stepRecords(step, index);
+  return { anchor: identity, records, hash: digest(JSON.stringify(records)),
+    ...(step.status === INVALID && { invalid: true }) };
+}
+
+function verifiedEntry(entry, index, identity) {
+  return entry?.anchor === identity && Array.isArray(entry.records) &&
+    (!entry.invalid || entry.records.length === 0) &&
+    entry.hash === digest(JSON.stringify(entry.records)) &&
+    entry.records.every(row => row && row.step === index && typeof row.kind === 'string');
+}
 
 function anchor(step) {
   const metadata = step?.metadata, source = metadata?.sourceTrajectoryStepInfo;
@@ -27,6 +43,47 @@ function createHistoryArchive(directory, maxBytes = 32 * 1024 * 1024) {
     return data;
   }
   return {
+    // Old archives skipped INVALID. Only the native owner can prove that a
+    // missing, now-cleared step contributed zero rows. Never guess from its ID.
+    async recoverInvalid(scope, steps, offset, readOriginals) {
+      const recovered = new Map();
+      const first = steps[offset], owner = first?.metadata?.sourceTrajectoryStepInfo?.cascadeId;
+      if (first?.status !== 'CORTEX_STEP_STATUS_CLEARED' || !anchor(first) || owner === scope ||
+          (first.metadata.sourceTrajectoryStepInfo.stepIndex ?? 0) !== offset) return recovered;
+      const originals = await readOriginals(owner, offset);
+      if (!Array.isArray(originals) || originals[0]?.status !== INVALID) return recovered;
+      // Read again after awaiting the owner. Never overwrite an entry saved
+      // concurrently or a conflicting/corrupt record.
+      const saved = readSource(scope);
+      if (!saved || typeof saved.entries !== 'object' || Array.isArray(saved.entries)) return recovered;
+      const ownerEntries = readSource(owner)?.entries || {};
+      let changed = false;
+      for (const [pos, original] of originals.entries()) {
+        const index = offset + pos, current = steps[index];
+        const source = current?.metadata?.sourceTrajectoryStepInfo;
+        if (original?.status !== INVALID || current?.status !== 'CORTEX_STEP_STATUS_CLEARED' ||
+            current.plannerResponse?.response != null || source?.cascadeId !== owner ||
+            (source.stepIndex ?? 0) !== index) continue;
+        const identity = anchor(current);
+        if (!identity || identity !== anchor(original)) continue;
+        const entry = archivedStep(original, index, identity);
+        if (Object.hasOwn(ownerEntries, index) && JSON.stringify(ownerEntries[index]) !== JSON.stringify(entry)) continue;
+        if (Object.hasOwn(saved.entries, index)) {
+          if (JSON.stringify(saved.entries[index]) !== JSON.stringify(entry)) continue;
+        } else {
+          saved.entries[index] = entry;
+          changed = true;
+        }
+        recovered.set(index, saved.entries[index].records);
+      }
+      if (!recovered.has(offset)) return new Map();
+      if (!changed) return recovered;
+      const data = JSON.stringify(saved);
+      if (Buffer.byteLength(data) > maxBytes) throw new Error('本地历史缓存超过容量限制，已保留上一份缓存');
+      const file = path.join(directory, scope + '.json');
+      fs.writeFileSync(file + '.tmp', data, { mode: 0o600 }); fs.renameSync(file + '.tmp', file);
+      return recovered;
+    },
     origin(rule) {
       const saved = readSource(rule.cascadeId);
       const origin = saved?.ruleOrigins?.[rule.key];
@@ -121,27 +178,32 @@ function createHistoryArchive(directory, maxBytes = 32 * 1024 * 1024) {
       for (const [index, step] of steps.entries()) {
         const identity = anchor(step);
         if (!identity) continue;
-        if (step.status === 'CORTEX_STEP_STATUS_CLEARED') {
+        if (step.status === 'CORTEX_STEP_STATUS_CLEARED' || step.status === INVALID) {
           let stored = entries[index];
-          // A new branch may already contain CLEARED steps. Only transfer
-          // records whose immutable native origin is identical in both views.
-          if (stored?.anchor !== identity) {
+          // A matching, valid non-empty parent outranks a transient INVALID
+          // snapshot. Never use an empty witness to replace a different origin.
+          if (stored?.anchor !== identity || stored.invalid) {
             for (const parent of parents) {
               if (index > parent.end) continue;
               if (!sources.has(parent.scope)) sources.set(parent.scope, readSource(parent.scope)?.entries);
               const candidate = sources.get(parent.scope)?.[index];
-              if (candidate?.anchor === identity) { stored = candidate; break; }
+              if (candidate?.anchor !== identity) continue;
+              stored = candidate;
+              if (!verifiedEntry(candidate, index, identity) || !candidate.invalid) break;
             }
           }
-          if (!stored || stored.anchor !== identity || !Array.isArray(stored.records) ||
-              stored.hash !== digest(JSON.stringify(stored.records)) ||
-              stored.records.some(row => !row || row.step !== index || typeof row.kind !== 'string')) continue;
+          if (step.status === INVALID && !stored && !Object.hasOwn(entries, index)) {
+            stored = archivedStep(step, index, identity);
+          }
+          if (!verifiedEntry(stored, index, identity)) continue;
+          if (stored.invalid && Object.hasOwn(entries, index) && !verifiedEntry(entries[index], index, identity)) continue;
+          if (step.status === INVALID && Object.hasOwn(entries, index) && entries[index]?.anchor !== identity) continue;
           const text = step.plannerResponse?.response;
           if (typeof text === 'string' && text !== stored.records.find(row => row.kind === 'assistant')?.text) continue;
-          next[index] = stored; cleared.set(index, stored.records);
+          next[index] = stored;
+          if (step.status === 'CORTEX_STEP_STATUS_CLEARED') cleared.set(index, stored.records);
         } else if (terminal.has(step.status)) {
-          const records = stepRecords(step, index);
-          next[index] = { anchor: identity, records, hash: digest(JSON.stringify(records)) };
+          next[index] = archivedStep(step, index, identity);
         }
       }
       const data = JSON.stringify({ version: 1, scope, entries: next, ruleOrigins });

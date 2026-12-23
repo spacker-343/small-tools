@@ -28,6 +28,111 @@ function clear(steps) {
   return copy;
 }
 
+test('INVALID has a verified empty record after retention, restart and fork', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-invalid-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const x = fixture();
+  x.steps[1].status = 'CORTEX_STEP_STATUS_INVALID';
+  const before = buildEditPlan(x.steps, x.rules, x.body);
+  createHistoryArchive(dir).capture(ID, x.steps);
+  const retained = clear(x.steps);
+  const archive = createHistoryArchive(dir);
+  for (const rows of [archive.capture(ID, retained), archive.capture(OTHER, retained, [{ scope: ID, end: 2 }])]) {
+    assert.deepEqual(rows.get(1), []);
+    assert.deepEqual(buildEditPlan(retained, x.rules, x.body, rows), before);
+  }
+  assert.ok(!fs.readFileSync(path.join(dir, ID + '.json'), 'utf8').includes('actual tool output'));
+  // A transient INVALID must not erase a previously archived completed result.
+  const valid = fixture();
+  archive.capture(ID, valid.steps); archive.capture(ID, x.steps);
+  assert.match(archive.capture(ID, retained).get(1)[0].data, /actual tool output/);
+});
+
+test('a transient child INVALID cannot hide a matching complete parent, including through an empty nearer parent', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-invalid-parent-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const archive = createHistoryArchive(dir), x = fixture();
+  const middle = '33333333-3333-4333-8333-333333333333';
+  const transient = structuredClone(x.steps);
+  transient[1].status = 'CORTEX_STEP_STATUS_INVALID';
+  archive.capture(ID, x.steps);
+  archive.capture(middle, transient);
+  archive.capture(OTHER, transient, [{ scope: middle, end: 2 }, { scope: ID, end: 2 }]);
+  const rows = createHistoryArchive(dir).capture(OTHER, clear(x.steps));
+  assert.match(rows.get(1)[0].data, /actual tool output/);
+});
+
+test('inherited INVALID cannot displace a conflicting local result or override an owner result during recovery', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-invalid-conflict-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const archive = createHistoryArchive(dir), x = fixture(), local = fixture();
+  x.steps[1].status = 'CORTEX_STEP_STATUS_INVALID';
+  local.steps[1].metadata.createdAt = 'other-time';
+  archive.capture(ID, x.steps);
+  archive.capture(OTHER, local.steps);
+  const file = path.join(dir, OTHER + '.json'), bytes = fs.readFileSync(file);
+  const rows = archive.capture(OTHER, clear(x.steps), [{ scope: ID, end: 2 }]);
+  assert.equal(rows.has(1), false);
+  assert.deepEqual(fs.readFileSync(file), bytes);
+  assert.match(archive.capture(OTHER, clear(local.steps)).get(1)[0].data, /actual tool output/);
+  const fresh = '33333333-3333-4333-8333-333333333333';
+  archive.capture(ID, fixture().steps);
+  archive.capture(fresh, clear(x.steps));
+  const restored = await archive.recoverInvalid(fresh, clear(x.steps), 1, async () => [x.steps[1]]);
+  assert.equal(restored.size, 0);
+});
+
+test('legacy gap only recovers from identical INVALID owner and remains reusable without any more lookups', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-legacy-gap-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const archive = createHistoryArchive(dir), x = fixture();
+  x.steps[1].status = 'CORTEX_STEP_STATUS_INVALID';
+  const steps = structuredClone(x.steps); steps[1] = clear(x.steps)[1];
+  const missing = archive.capture(OTHER, steps);
+  assert.throws(() => buildEditPlan(steps, x.rules, x.body, missing), { code: 'EDIT_HISTORY_GAP', stepIndex: 1 });
+  const file = path.join(dir, OTHER + '.json'), original = fs.readFileSync(file);
+  for (const status of ['DONE', 'ERROR', 'CANCELED', 'CLEARED', 'RUNNING']) {
+    const result = await archive.recoverInvalid(OTHER, steps, 1, async () => [{ ...x.steps[1], status: 'CORTEX_STEP_STATUS_' + status }]);
+    assert.equal(result.size, 0);
+  }
+  for (const mutate of [
+    v => { v.metadata.createdAt = 'other'; },
+    v => { v.metadata.modelApiContentId = 'changed'; },
+    v => { v.metadata.sourceTrajectoryStepInfo.stepIndex = 2; },
+    v => { v.metadata.sourceTrajectoryStepInfo.trajectoryId = ID; },
+    v => { v.metadata.sourceTrajectoryStepInfo.cascadeId = OTHER; }
+  ]) {
+    const originalStep = structuredClone(x.steps[1]); mutate(originalStep);
+    assert.equal((await archive.recoverInvalid(OTHER, steps, 1, async () => [originalStep])).size, 0);
+  }
+  assert.equal((await archive.recoverInvalid(ID, steps, 1, () => assert.fail('self lookup'))).size, 0);
+  assert.deepEqual(fs.readFileSync(file), original);
+  const restored = await archive.recoverInvalid(OTHER, steps, 1, async (owner, offset) => {
+    assert.equal(owner, ID); assert.equal(offset, 1); return x.steps.slice(1);
+  });
+  assert.deepEqual([...restored], [[1, []]]);
+  const rows = createHistoryArchive(dir).capture(OTHER, steps);
+  assert.deepEqual(buildEditPlan(steps, x.rules, x.body, rows), buildEditPlan(x.steps, x.rules, x.body));
+});
+
+test('legacy lookup never overwrites a concurrent archive write or accepts retained assistant text', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-concurrent-gap-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const archive = createHistoryArchive(dir), x = fixture();
+  const steps = structuredClone(x.steps); steps[1] = clear(x.steps)[1];
+  archive.capture(OTHER, steps);
+  const original = { ...x.steps[1], status: 'CORTEX_STEP_STATUS_INVALID' };
+  steps[1].plannerResponse = { response: 'retained' };
+  assert.equal((await archive.recoverInvalid(OTHER, steps, 1, async () => [original])).size, 0);
+  delete steps[1].plannerResponse;
+  const recovered = await archive.recoverInvalid(OTHER, steps, 1, async () => {
+    archive.capture(OTHER, x.steps);
+    return [original];
+  });
+  assert.equal(recovered.size, 0);
+  assert.match(archive.capture(OTHER, steps).get(1)[0].data, /actual tool output/);
+});
+
 test('retention preserves exact corrected history, partition weights and fingerprint across restart', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-archive-'));
   try {

@@ -9,11 +9,26 @@ const { EventEmitter } = require('node:events');
 const ID = '11111111-1111-4111-8111-111111111111';
 const CHILD = '22222222-2222-4222-8222-222222222222';
 
+test('native-only startup skips the editor, including broken local history, IPC and endpoint changes', t => {
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-direct-'));
+  t.after(() => fs.rmSync(folder, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(folder, '.local'));
+  fs.writeFileSync(path.join(folder, '.local', 'native-only'), '');
+  fs.writeFileSync(path.join(folder, '.local', 'edits.json'), 'invalid json');
+  const context = vm.createContext({ module: { exports: {} }, __dirname: folder, process, console, Buffer, URL,
+    require: name => name === 'electron' ? {} : name.startsWith('./') ? require(path.join(__dirname, '..', name)) : require(name) });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '../main.cjs'), 'utf8'), context);
+  const server = new Proxy({}, { get() { throw new Error('native mode must not touch the language server'); } });
+  assert.equal(context.module.exports.start(server), undefined);
+  assert.equal(context.__agyChatEditorRuntime, undefined);
+  assert.deepEqual(fs.readdirSync(path.join(folder, '.local')).sort(), ['edits.json', 'native-only']);
+});
+
 test('accepts a live /c/id chat, persists an edit, and never quits the app', async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-main-test-'));
   fs.writeFileSync(path.join(directory, 'renderer.js'), 'void 0;');
   const calls = [], handlers = new Map(), application = new EventEmitter();
-  let quit = false, configuredEndpoint = 'https://example.com';
+  let quit = false, configuredEndpoint = 'https://example.com', observe, planRequest, ownerPage = [];
   application.quit = () => { quit = true; };
   const steps = [{ type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE', status: 'CORTEX_STEP_STATUS_DONE',
     metadata: { createdAt: '2026-11-28T00:00:00Z', modelApiContentId: 'bot-a',
@@ -27,7 +42,8 @@ test('accepts a live /c/id chat, persists an edit, and never quits the app', asy
       const response = new EventEmitter(); response.statusCode = 200;
       queueMicrotask(() => {
         callback(response);
-        response.emit('data', Buffer.from(JSON.stringify(method === 'GetCascadeTrajectorySteps' ? { steps: data.stepOffset ? [] : steps } : {})));
+        const page = data.disableRehydration ? ownerPage : data.stepOffset ? [] : steps;
+        response.emit('data', Buffer.from(JSON.stringify(method === 'GetCascadeTrajectorySteps' ? { steps: page } : {})));
         response.emit('end');
       });
     };
@@ -45,7 +61,7 @@ test('accepts a live /c/id chat, persists an edit, and never quits the app', asy
   const prevLockEnv = process.env.AGY_UPDATE_GUARD_LOCK_FILE;
   process.env.AGY_UPDATE_GUARD_LOCK_FILE = lockFile;
   const module = { exports: {} };
-  const context = vm.createContext({ module, exports: module.exports, __dirname: directory, process, console, Buffer, URL,
+  const context = vm.createContext({ module, exports: module.exports, __dirname: directory, process, console, Buffer, URL, AbortSignal,
     require: name => name === 'electron' ? electron : name === 'node:http' ? fakeHTTP : name === 'node:https' ? fakeHTTPS : name === './branches.cjs' ? {
       createBranches: options => require('../branches.cjs').createBranches({ ...options,
         lineage: async (_, scope) => scope === CHILD ? [{ scope: ID, end: 0, atUs: (Date.now() + 1000) * 1000 }] : [] }),
@@ -53,8 +69,12 @@ test('accepts a live /c/id chat, persists an edit, and never quits the app', asy
       ...require('../summary-edits.cjs'),
       createSummaryEdits: directory => require('../summary-edits.cjs').createSummaryEdits(directory, async () => []),
     } : name === './proxy.cjs' ? {
-      createProxy: () => ({ editorSummaryEngine: { preview: () => 'summary without old reply' },
-        once() {}, listen(_port, _host, callback) { callback(); }, address: () => ({ port: 23456 }), close() {} }),
+      createProxy: options => {
+        observe = options.onEvidence;
+        planRequest = options.getRulesForRequest;
+        return { editorSummaryEngine: { preview: () => 'summary without old reply' },
+          once() {}, listen(_port, _host, callback) { callback(); }, address: () => ({ port: 23456 }), close() {} };
+      },
     } : name.startsWith('./') ? require(path.join(__dirname, '..', name)) : require(name) });
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../main.cjs'), 'utf8'), context);
   let runtime;
@@ -79,6 +99,14 @@ test('accepts a live /c/id chat, persists an edit, and never quits the app', asy
     const listed = await handler(event, { action: 'list' });
     assert.ok(httpCalls > 0);
     assert.equal(listed.updateLocked, true);
+    observe({ scope: CHILD, at: Date.now(), state: 'blocked', summary: { node: {
+      code: 'EDIT_SUMMARY_REJECTED', response: { finishReason: 'PROMPT_BLOCKED', blockReason: 'OTHER' } } } });
+    observe({ scope: ID, at: Date.now(), state: 'forwarded', status: 200, evidence: [{ state: 'rewritten' }] });
+    assert.equal((await handler(event, { action: 'list' })).notices.length, 0);
+    const childNotice = () => handler(event, { action: 'list', noticeScopes: [CHILD] });
+    assert.equal((await childNotice()).notices[0].code, 'PROMPT_BLOCKED / OTHER');
+    observe({ scope: CHILD, at: Date.now(), state: 'forwarded', status: 200, evidence: [] });
+    assert.equal((await childNotice()).notices.length, 0);
     fs.writeFileSync(lockFile, JSON.stringify({ locked: false }));
     const listedUnlocked = await handler(event, { action: 'list' });
     assert.equal(listedUnlocked.updateLocked, false);
@@ -153,7 +181,27 @@ test('accepts a live /c/id chat, persists an edit, and never quits the app', asy
     await assert.rejects(handler(event, change), /已变化/);
     await handler(event, { action: 'summary-reset', scope: ID, revision: manual.revision });
     assert.equal((await readSummary()).text, current.text);
-    steps.pop();
+    // Keep the already archived checkpoint at index 2. The gap must be
+    // genuinely absent, not a reused position with a conflicting identity.
+    const origin = { createdAt: 'prior', modelApiContentId: 'prior-token',
+      sourceTrajectoryStepInfo: { cascadeId: CHILD, trajectoryId: CHILD, stepIndex: 3 } };
+    steps.push({ status: 'CORTEX_STEP_STATUS_CLEARED', metadata: origin, generic: {} },
+      { status: 'CORTEX_STEP_STATUS_DONE', checkpoint: { sessionSummary: 'old checkpoint', includedStepIndexEnd: 4 } });
+    const requestPlan = () => planRequest({ requestId: 'agent/' + ID + '/t', request: { contents: [
+      { role: 'user', parts: [{ text: '<CONTEXT_SUMMARY>old checkpoint</CONTEXT_SUMMARY>' }] }
+    ] } }, runtime.getRules());
+    const lookups = () => calls.filter(c => c.data.disableRehydration);
+    await assert.rejects(requestPlan(), { code: 'EDIT_HISTORY_GAP', stepIndex: 3 });
+    assert.equal(lookups().length, 1);
+    assert.deepEqual(lookups()[0].data, { cascadeId: CHILD, stepOffset: 3, disableRehydration: true });
+    ownerPage = [{ status: 'CORTEX_STEP_STATUS_INVALID', metadata: origin }];
+    const repaired = await requestPlan();
+    assert.equal(repaired.compaction.records.some(row => row.step === 3), false);
+    assert.ok(repaired.compaction.records.some(row => row.text === '**edited native reply**'));
+    assert.equal(lookups().length, 2);
+    assert.equal((await requestPlan()).compaction.fingerprint, repaired.compaction.fingerprint);
+    assert.equal(lookups().length, 2);
+    steps.splice(2);
     assert.equal(quit, false);
     // The native endpoint can return >32 MiB even though the edited reply is tiny.
     for (let index = 0; index < 34; index++) steps.push({ type: 'tool', payload: 'x'.repeat(1024 * 1024) });

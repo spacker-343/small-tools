@@ -29,6 +29,8 @@ function atomicJSON(file, value) {
   const temporary = file + '.tmp'; fs.writeFileSync(temporary, JSON.stringify(value, null, 2), { mode: 0o600 }); fs.renameSync(temporary, file);
 }
 function start(languageServer) {
+  // Native startup must work even when the local edit history is unreadable.
+  if (fs.existsSync(path.join(LOCAL, 'native-only'))) return;
   if (globalThis.__agyChatEditorRuntime) throw new Error('请先卸载旧的运行时实例');
   let rules = fs.existsSync(EDITS) ? JSON.parse(fs.readFileSync(EDITS, 'utf8')) : [];
   if (!Array.isArray(rules)) throw new Error('编辑规则文件损坏');
@@ -43,18 +45,40 @@ function start(languageServer) {
     await branches.ensure(scope);
     await summaries.prepare(scope);
   }
-  function planFor(scope, steps, active, body) {
+  async function prepareEditPlan(scope, steps, active, body) {
     const manual = summaries.current(scope, steps);
     if (!active.length && !manual) return { rules: [], currentSteps: steps };
     const applicable = historyArchive.partitionRules(scope, steps, active);
-    const plan = buildEditPlan(steps, applicable.active, body, historyArchive.capture(scope, steps), manual);
+    const cleared = historyArchive.capture(scope, steps);
+    const build = () => buildEditPlan(steps, applicable.active, body, cleared, manual);
+    let plan;
+    try { plan = build(); }
+    catch (error) {
+      if (error.code !== 'EDIT_HISTORY_GAP') throw error;
+      // One local lookup on a proven gap only. Keep just the native origin
+      // metadata of INVALID steps. No model call or reconstruction of content.
+      const recovered = await historyArchive.recoverInvalid(scope, steps, error.stepIndex, async (cascadeId, stepOffset) => {
+        const result = await callService('GetCascadeTrajectorySteps',
+          { cascadeId, stepOffset, disableRehydration: true }, AbortSignal.timeout(3000),
+          step => {
+            if (step?.status !== 'CORTEX_STEP_STATUS_INVALID' || !step.metadata) return null;
+            const { createdAt, modelApiContentId, sourceTrajectoryStepInfo } = step.metadata;
+            return { status: step.status, metadata: { createdAt, modelApiContentId, sourceTrajectoryStepInfo } };
+          }
+        ).catch(() => null);
+        return result?.steps;
+      });
+      if (!recovered.has(error.stepIndex)) throw error;
+      for (const [index, rows] of recovered) cleared.set(index, rows);
+      plan = build();
+    }
     plan.inactive = applicable.inactive.map(rule => ({ key: rule.key, state: 'outside-current-history' }));
     return { ...plan, currentSteps: steps };
   }
   function trusted(frame) {
     try { return new URL(frame.url).origin === new URL(languageServer.getLsBaseUrl()).origin; } catch { return false; }
   }
-  const call = (method, data, signal) => new Promise((resolve, reject) => {
+  const callService = (method, data, signal, selectStep) => new Promise((resolve, reject) => {
     const base = new URL(languageServer.getLsBaseUrl());
     if (!['127.0.0.1', '[::1]', 'localhost'].includes(base.hostname) || base.username || base.password ||
         !['http:', 'https:'].includes(base.protocol)) throw new Error('无效的本地会话服务地址');
@@ -64,7 +88,7 @@ function start(languageServer) {
         'x-codeium-csrf-token': languageServer.getLsCsrfToken() } }, response => {
         const chunks = []; let bytes = 0, failed = false;
         const trajectory = method === 'GetCascadeTrajectorySteps' && response.statusCode === 200
-          ? createTrajectoryReader({ selectStep: data.disableRehydration ? selectCheckpointStep : undefined }) : null;
+          ? createTrajectoryReader({ selectStep }) : null;
         const fail = error => { if (!failed) { failed = true; reject(error); request.destroy(error); } };
         response.on('error', fail);
         response.on('aborted', () => fail(new Error('本地会话读取中断，请重试')));
@@ -110,8 +134,8 @@ function start(languageServer) {
           summaryCacheFile: path.join(LOCAL, 'summary-cache.json'),
           summaryReceiptFile: path.join(LOCAL, 'forward-history.json'),
           loadCheckpointSteps: async cascadeId => {
-            const result = await call('GetCascadeTrajectorySteps',
-              { cascadeId, stepOffset: 0, disableRehydration: true }, AbortSignal.timeout(3000));
+            const result = await callService('GetCascadeTrajectorySteps',
+              { cascadeId, stepOffset: 0, disableRehydration: true }, AbortSignal.timeout(3000), selectCheckpointStep);
             return result.steps;
           },
           getRulesForRequest: async (body, snapshot) => {
@@ -119,16 +143,17 @@ function start(languageServer) {
           const active = snapshot.filter(rule => rule.cascadeId === cascadeId);
           if (!cascadeId || (!active.length && !summaries.has(cascadeId))) return [];
           const currentSteps = await getSteps(cascadeId);
-          return planFor(cascadeId, currentSteps, active, body);
+          return prepareEditPlan(cascadeId, currentSteps, active, body);
         }, onEvidence: value => {
-          if (value.state === 'forwarded' && !value.evidence?.length) return;
+          if (value.state === 'forwarded' && !value.evidence?.length &&
+              (!value.scope || (value.status < 400 && !recordReceipt.noticesFor([value.scope]).length))) return;
           last = value;
           try { atomicJSON(path.join(LOCAL, 'last-forward.json'), value); recordReceipt(value); }
           catch (error) { console.error('Unable to write local editor receipt:', error.message); }
         } });
         await new Promise((resolve, reject) => { relay.once('error', reject); relay.listen(0, '127.0.0.1', resolve); });
       }
-      await call('SetCloudCodeURL', { url: `http://127.0.0.1:${relay.address().port}` });
+      await callService('SetCloudCodeURL', { url: `http://127.0.0.1:${relay.address().port}` });
       activatedPid = handle.pid;
     })().finally(() => { activation = undefined; });
     return activation;
@@ -136,7 +161,7 @@ function start(languageServer) {
   async function getSteps(cascadeId) {
     const all = [];
     while (all.length < 100000) {
-      const result = await call('GetCascadeTrajectorySteps', { cascadeId, stepOffset: all.length });
+      const result = await callService('GetCascadeTrajectorySteps', { cascadeId, stepOffset: all.length });
       if (!result.steps?.length) return all;
       all.push(...result.steps);
     }
@@ -201,7 +226,7 @@ function start(languageServer) {
       const native = steps[index].checkpoint.sessionSummary;
       const body = { request: { contents: [{ role: 'user', parts: [{ text: '<CONTEXT_SUMMARY>' + native + '</CONTEXT_SUMMARY>' }] }] } };
       const active = branches.effective().filter(rule => rule.cascadeId === scope);
-      const plan = planFor(scope, steps, active, body);
+      const plan = await prepareEditPlan(scope, steps, active, body);
       const view = summaryView(scope, steps, index, plan, relay.editorSummaryEngine);
       if (!write) return view;
       if (view.revision !== data.revision) throw new Error('摘要或历史编辑已变化，请重新打开核对，草稿尚未保存');
@@ -222,7 +247,9 @@ function start(languageServer) {
       if (route) scopes.add(route[1]);
       // One unavailable view must not suppress saved previews in another.
       await Promise.allSettled([...scopes].map(branches.ensure));
-      return { ok: true, rules: branches.effective(), last, updateLocked: isUpdateLocked() };
+      // Child panels can show diagnostics without initiating lineage lookups.
+      if (Array.isArray(data.noticeScopes)) for (const id of data.noticeScopes) if (UUID.test(id)) scopes.add(id);
+      return { ok: true, rules: branches.effective(), last, notices: recordReceipt.noticesFor(scopes), updateLocked: isUpdateLocked() };
     }
     if (data?.action === 'status') return { ok: true, state: 'live', last, updateLocked: isUpdateLocked(), active: !!relay && activatedPid === languageServer.getLsProcess()?.pid };
     throw new Error('未知编辑器操作');
@@ -247,7 +274,7 @@ function start(languageServer) {
   const runtime = { activate, save, getRules: branches.effective, getLast: () => last,
     async dispose() {
       stopped = true; app.off('web-contents-created', created); listeners.forEach(remove => remove()); ipcMain.removeHandler(CHANNEL);
-      if (relay) { await call('SetCloudCodeURL', { url: upstream }); relay.close(); }
+      if (relay) { await callService('SetCloudCodeURL', { url: upstream }); relay.close(); }
       delete globalThis.__agyChatEditorRuntime;
     },
   };

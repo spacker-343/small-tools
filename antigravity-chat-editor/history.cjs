@@ -79,7 +79,8 @@ function historyRecords(steps, rules, start, end, safeSummary, clearedRecords) {
   for (let index = start; index < end; index++) {
     const step = steps[index];
     const rows = step?.status === 'CORTEX_STEP_STATUS_CLEARED' ? clearedRecords?.get(index) : stepRecords(step, index);
-    if (!rows) throw new Error(`原生历史第 ${index} 步已清理且缺少可核验的本地缓存，无法完整重建摘要`);
+    if (!rows) throw Object.assign(new Error(`原生历史第 ${index} 步已清理且缺少可核验的本地缓存，无法完整重建摘要`),
+      { code: 'EDIT_HISTORY_GAP', stepIndex: index });
     for (const row of rows) {
       const edit = row.kind === 'assistant' && edits.get(index);
       records.push(edit ? { ...row, messageId: edit.messageId, edited: true, text: edit.text } : { ...row });
