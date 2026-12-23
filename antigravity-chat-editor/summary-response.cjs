@@ -6,6 +6,8 @@ function responseError(code, message, diagnostics) {
 }
 const refusals = new Set(['PROMPT_BLOCKED', 'SAFETY', 'RECITATION', 'BLOCKLIST', 'PROHIBITED_CONTENT',
   'SPII', 'IMAGE_SAFETY', 'IMAGE_PROHIBITED_CONTENT', 'IMAGE_RECITATION', 'MODEL_ARMOR']);
+// Only retain known protocol enums. Never log free-form provider feedback.
+const promptBlocks = new Set(['SAFETY', 'OTHER', 'BLOCKLIST', 'PROHIBITED_CONTENT', 'IMAGE_SAFETY', 'MODEL_ARMOR']);
 function finishCode(reason) {
   if (reason === 'MALFORMED_FUNCTION_CALL') return 'EDIT_SUMMARY_MALFORMED_CALL';
   if (reason === 'MAX_TOKENS' || reason === 'CONTINUATION') return 'EDIT_SUMMARY_TRUNCATED';
@@ -46,6 +48,9 @@ function findResponseRejection(buffer, headers = {}) {
       const reason = rejected(response);
       if (!reason) continue;
       const error = finishError(reason, { bytes: buffer.length });
+      if (reason === 'PROMPT_BLOCKED' && promptBlocks.has(response?.promptFeedback?.blockReason)) {
+        error.responseDiagnostics.blockReason = response.promptFeedback.blockReason;
+      }
       if (error.code === 'EDIT_SUMMARY_REJECTED') return error;
       if (error.code === 'EDIT_SUMMARY_MALFORMED_CALL') malformed = error;
       else terminal = error;

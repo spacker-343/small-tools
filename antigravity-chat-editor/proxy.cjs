@@ -72,6 +72,28 @@ function rewriteRequest(body, rules) {
   return { changed, evidence };
 }
 
+// An input block has no generated candidate. Keep it distinct from an
+// output safety stop and never send partial text or free-form feedback.
+function summaryRefusalResponse(error, url, scope) {
+  const details = error.responseDiagnostics;
+  if (!scope || error.summaryProgress?.scope !== scope || error.code !== 'EDIT_SUMMARY_REJECTED' ||
+      details?.httpStatus !== 200) return null;
+  let response, delivery;
+  if (details.finishReason === 'PROMPT_BLOCKED' && details.blockReason) {
+    response = { promptFeedback: { blockReason: details.blockReason } };
+    delivery = 'prompt-blocked';
+  } else if (details.finishReason === 'SAFETY') {
+    response = { candidates: [{ index: 0, finishReason: details.finishReason }] };
+    delivery = 'safety-stop';
+  } else return null;
+  const parsed = new URL(url, 'http://localhost');
+  const json = JSON.stringify({ response });
+  if (parsed.pathname === '/v1internal:streamGenerateContent' && parsed.searchParams.get('alt') === 'sse')
+    return { delivery, type: 'text/event-stream', body: 'data: ' + json + '\n\n' };
+  if (parsed.pathname === '/v1internal:generateContent') return { delivery, type: 'application/json', body: json };
+  return null;
+}
+
 function createProxy({ upstream, getRules, prepareScope, onEvidence, summaryCacheFile, summaryReceiptFile, loadCheckpointSteps,
   summaryRevision = () => '', hasManual = () => false,
   summaryEngine = createSummaryEngine({ upstream, cacheFile: summaryCacheFile, receiptFile: summaryReceiptFile, onProgress: onEvidence }),
@@ -95,11 +117,18 @@ function createProxy({ upstream, getRules, prepareScope, onEvidence, summaryCach
     }
     const chunks = []; let size = 0;
     const controller = new AbortController();
-    outgoing.on('close', () => { if (!outgoing.writableFinished) controller.abort(); });
+    const started = Date.now();
+    let scope, forward, phase = 'request', failed = false;
+    outgoing.on('close', () => {
+      if (outgoing.writableFinished || failed) return;
+      controller.abort();
+      forward?.destroy();
+      if (scope) onEvidence({ state: 'client-cancelled', scope, phase, elapsedMs: Date.now() - started, at: Date.now() });
+    });
     incoming.on('data', chunk => { size += chunk.length; if (size > 32 * 1024 * 1024) incoming.destroy(new Error('模型请求过大')); else chunks.push(chunk); });
     incoming.on('error', () => { if (!outgoing.headersSent) outgoing.writeHead(413); outgoing.end('Request too large'); });
     incoming.on('end', async () => {
-      let body = Buffer.concat(chunks), evidence = [], scope;
+      let body = Buffer.concat(chunks), evidence = [];
       const headers = { ...incoming.headers, host: target.host };
       delete headers.connection; delete headers['transfer-encoding'];
       try {
@@ -120,11 +149,13 @@ function createProxy({ upstream, getRules, prepareScope, onEvidence, summaryCach
             const revision = rules => hash(JSON.stringify([summaryRevision(scope), rules.filter(rule => rule.cascadeId === scope)]));
             let plan, retention, rebuilt;
             for (let attempt = 0; ; attempt++) {
+              phase = 'prepare';
               if (attempt >= 3) throw new Error('同一会话的编辑持续变化，已阻止发送旧内容，请重试');
               const before = revision(getRules());
               ({ plan, retention } = await preparePlan(scope, json));
               if (before !== revision(getRules())) continue;
               if (plan.compaction) {
+                phase = 'summary';
                 const cp = plan.compaction;
                 rebuilt = cp.manualText && cp.delta !== null ? { summary: '', cached: true, incremental: true } :
                   await summaryEngine.rebuild(cp, { body: json, headers, signal: controller.signal });
@@ -158,26 +189,46 @@ function createProxy({ upstream, getRules, prepareScope, onEvidence, summaryCach
           }
         }
       } catch (error) {
-        if (outgoing.destroyed) return;
+        if (outgoing.destroyed || controller.signal.aborted) return;
+        const stop = summaryRefusalResponse(error, incoming.url, scope);
         onEvidence({ state: 'blocked', scope, path: incoming.url.split('?')[0], error: error.message,
+          ...(error.code === 'EDIT_HISTORY_GAP' && { code: error.code, stepIndex: error.stepIndex }),
+          ...(stop ? { delivery: stop.delivery } : {}),
           ...(error.summaryProgress ? { scope: error.summaryProgress.scope, summary: error.summaryProgress } : {}), at: Date.now() });
+        if (stop) {
+          outgoing.writeHead(200, { 'content-type': stop.type, 'cache-control': 'no-store' });
+          outgoing.end(stop.body); return;
+        }
         outgoing.writeHead(409, { 'content-type': 'application/json' });
         outgoing.end(JSON.stringify({ error: { code: 409, message: error.message, status: 'FAILED_PRECONDITION' } })); return;
       }
+      if (outgoing.destroyed || controller.signal.aborted) return;
       headers['content-length'] = String(body.length);
-      const forward = https.request({ hostname: target.hostname, port: target.port || 443,
-        path: target.pathname.replace(/\/$/, '') + incoming.url, method: incoming.method, headers }, response => {
-        onEvidence({ state: 'forwarded', scope, status: response.statusCode, evidence, at: Date.now() });
-        outgoing.writeHead(response.statusCode, response.headers); response.pipe(outgoing);
-        response.on('error', () => outgoing.destroy());
-      });
-      forward.setTimeout(180000, () => forward.destroy(new Error('上游超时')));
-      forward.on('error', error => {
-        onEvidence({ state: 'upstream-error', scope, error: error.message, evidence, at: Date.now() });
-        if (!outgoing.headersSent) outgoing.writeHead(502);
+      phase = 'awaiting-headers';
+      const upstreamFailure = error => {
+        if (controller.signal.aborted || failed || outgoing.writableFinished) return;
+        failed = true;
+        onEvidence({ state: 'upstream-error', scope, phase, code: error.code, elapsedMs: Date.now() - started,
+          error: error.message, evidence, at: Date.now() });
+        if (outgoing.headersSent) { outgoing.destroy(); return; }
+        outgoing.writeHead(502);
         outgoing.end('Local model relay failed');
+      };
+      forward = https.request({ hostname: target.hostname, port: target.port || 443,
+        path: target.pathname.replace(/\/$/, '') + incoming.url, method: incoming.method, headers }, response => {
+        response.on('error', upstreamFailure);
+        if (controller.signal.aborted || failed) { response.destroy(); return; }
+        phase = 'streaming';
+        onEvidence({ state: 'forwarded', scope, status: response.statusCode, evidence, at: Date.now() });
+        // Upstream connection lifetime is independent. Propagating "close" can
+        // make a truncated chunked stream look like a normal EOF to the client.
+        const responseHeaders = { ...response.headers };
+        delete responseHeaders.connection;
+        delete responseHeaders['keep-alive'];
+        outgoing.writeHead(response.statusCode, responseHeaders); response.pipe(outgoing);
       });
-      outgoing.on('close', () => { if (!outgoing.writableFinished) forward.destroy(); });
+      forward.setTimeout(180000, () => forward.destroy(Object.assign(new Error('上游超时'), { code: 'ETIMEDOUT' })));
+      forward.on('error', upstreamFailure);
       forward.end(body);
     });
   });

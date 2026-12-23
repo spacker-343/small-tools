@@ -42,7 +42,11 @@ function summaryGenerationConfig(template) {
 }
 
 function summaryTimeout(code, message) { const error = new Error(message); error.code = code; return error; }
-const transientSummaryError = error => ['EDIT_SUMMARY_IDLE_TIMEOUT', 'EDIT_SUMMARY_DEADLINE', 'EDIT_SUMMARY_RESPONSE_ABORTED', 'EDIT_SUMMARY_INCOMPLETE', 'ETIMEDOUT', 'ECONNRESET'].includes(error?.code) || [502, 503, 504].includes(error?.statusCode);
+function isTemporaryTransportFailure(error) {
+  if (error.statusCode) return !error.code && [408, 500, 502, 503, 504].includes(error.statusCode);
+  return ['EDIT_SUMMARY_IDLE_TIMEOUT', 'EDIT_SUMMARY_DEADLINE', 'EDIT_SUMMARY_RESPONSE_ABORTED',
+    'ETIMEDOUT', 'ECONNRESET', 'EPIPE', 'ECONNREFUSED', 'EAI_AGAIN'].includes(error.code);
+}
 
 function generate(upstream, template, headers, prompt, signal) {
   const generationConfig = summaryGenerationConfig(template);
@@ -63,6 +67,7 @@ function generate(upstream, template, headers, prompt, signal) {
       settled = true; clearTimeout(deadline);
       if (!error) return resolve(value);
       const failure = findResponseRejection(Buffer.concat(buffers), responseHeaders);
+      if (failure?.code === 'EDIT_SUMMARY_REJECTED') failure.responseDiagnostics.httpStatus = status;
       if (failure && failure.code !== 'EDIT_SUMMARY_MALFORMED_CALL' && failure.code !== 'EDIT_SUMMARY_SERVICE_ERROR') return reject(failure);
       // A format event in an HTTP error body must not turn a 4xx into a retry.
       if (error.statusCode || (status && status !== 200)) {
@@ -168,6 +173,7 @@ function createSummaryEngine({ upstream, cacheFile, receiptFile, generateText = 
     if (cached !== null) { checkAbort(signal); return { summary: cached, cached: true, key }; }
     return sharedTask(nodePending, key, async sharedSignal => {
       let summary, rateLimited = false, retriedWhole = false;
+      let transportOnly = true;
       for (;;) {
         checkAbort(sharedSignal);
         try {
@@ -175,13 +181,19 @@ function createSummaryEngine({ upstream, cacheFile, receiptFile, generateText = 
           break;
         } catch (error) {
           checkAbort(sharedSignal);
+          const transport = isTemporaryTransportFailure(error);
+          transportOnly &&= transport;
           if (error.statusCode === 429 && !rateLimited && (error.retryAfterMs ?? 1000) <= 60000) {
             rateLimited = true; pool.serial(Math.max(1000, error.retryAfterMs || 0)); continue;
           }
           const malformed = error.code === 'EDIT_SUMMARY_MALFORMED_CALL';
-          const recoverable = depth === 0 && (malformed || transientSummaryError(error));
+          const recoverable = depth === 0 && (malformed || transport ||
+            error.code === 'EDIT_SUMMARY_INCOMPLETE' || error.code === 'EDIT_SUMMARY_EMPTY');
           // A malformed output gets one whole retry, then at most one split.
-          const slices = recoverable && (!malformed || retriedWhole)
+          // Retry a bounded merge intact so a failed transport never leaves
+          // competing child requests when using the verified ordered inputs.
+          const boundedMerge = kind === 'merge' && !malformed && text.length <= LOCAL_LIMIT;
+          const slices = recoverable && !boundedMerge && (!malformed || retriedWhole)
             ? recoverySlices(text, { allowShort: malformed }) : null;
           if (recoverable && (!retriedWhole || slices)) {
             onRecovery({ kind, node: key, inputChars: text.length, split: !!slices, reason: error.code || ('HTTP_' + error.statusCode), response: error.responseDiagnostics });
@@ -192,7 +204,8 @@ function createSummaryEngine({ upstream, cacheFile, receiptFile, generateText = 
             summary = children.map((child, index) => 'Chronological part ' + (index + 1) + ':\n' + child.summary).join('\n\n');
             break;
           }
-          error.summaryNode = { kind, node: key, inputChars: text.length, recoveryDepth: depth, code: error.code, statusCode: error.statusCode, response: error.responseDiagnostics };
+          error.summaryNode = { kind, node: key, inputChars: text.length, recoveryDepth: depth, transportOnly,
+            code: error.code, statusCode: error.statusCode, response: error.responseDiagnostics };
           throw error;
         }
       }
@@ -300,8 +313,22 @@ function createSummaryEngine({ upstream, cacheFile, receiptFile, generateText = 
             progress('merge');
             const groups = segments(summaries.map((summary, order) => ({ order, summary, step: 0 })), chunkLimit);
             const previousSize = summaries.reduce((sum, value) => sum + value.length, 0);
-            const merged = await Promise.all(groups.map(part => node('merge',
-              (part.fragment ? 'Fragment metadata: ' + JSON.stringify(part.fragment) + '\n' : '') + part.text, plan, body, headers, workSignal, recovery)));
+            let merged;
+            try {
+              merged = await Promise.all(groups.map(part => node('merge',
+                (part.fragment ? 'Fragment metadata: ' + JSON.stringify(part.fragment) + '\n' : '') + part.text, plan, body, headers, workSignal, recovery)));
+            } catch (error) {
+              // Only the last reduction is optional. No missing map output, competing
+              // merge or recovery child, partial stream or rejected response is usable.
+              checkAbort(workSignal);
+              if (groups.length !== 1 || error.summaryNode?.recoveryDepth !== 0 ||
+                  !error.summaryNode.transportOnly || previousSize > LOCAL_LIMIT) throw error;
+              const ordered = summaries.join('\n\n---\n\n');
+              if (ordered.length > LOCAL_LIMIT) throw error;
+              recovery({ kind: 'merge', reason: error.code || 'HTTP_' + error.statusCode, mode: 'ordered-complete' });
+              summaries = [ordered];
+              break;
+            }
             const next = merged.map(result => result.summary);
             if (next.length >= summaries.length && next.reduce((sum, value) => sum + value.length, 0) >= previousSize) {
               merged.forEach(result => nodes.remove(result.key));
