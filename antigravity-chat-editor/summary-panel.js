@@ -3,6 +3,16 @@ const views = ['conversation-view', 'side-question-tab-conversation', 'subagent-
 const css = `
 .agy-summary-open{position:fixed;z-index:42;cursor:pointer;padding:4px 10px;border-radius:8px;background:#22252a;color:#e7eaf1;border:1px solid #64697399;font:12px/18px system-ui;box-shadow:0 2px 8px #0003}
 .agy-summary-open:hover,.agy-summary-panel button:hover{background:#343a43}
+.agy-request-notice{position:fixed;z-index:43;box-sizing:border-box;background:#231e1d;color:#f5eeea;border:1px solid #77533e;border-radius:11px;box-shadow:0 5px 22px #0005;padding:12px 14px;max-height:45vh;overflow:auto;overflow-wrap:anywhere;font:13px/1.55 system-ui;text-align:left}
+.agy-request-notice strong{display:block;margin-right:40px;font-weight:600;color:#ffc28e;font-size:14px}
+.agy-request-notice p{margin:5px 0 8px}
+.agy-request-notice code{display:block;font:12px/1.5 Consolas,monospace;color:#ffcdab;white-space:normal}
+.agy-request-notice small{display:block;font-size:11px;color:#cbbcb2;margin-top:3px}
+.agy-request-notice button{position:absolute;right:9px;top:9px;color:#ffcdab;background:none;border:0;border-radius:5px;cursor:pointer;font:12px/20px system-ui;padding:2px 5px}
+.agy-request-notice button:hover{background:#ffffff14}
+.agy-request-notice[data-folded]{padding:2px;border-radius:8px;width:auto!important}
+.agy-request-notice[data-folded] button{position:static}
+.agy-request-notice[data-folded] [role=alert]{display:none}
 .agy-summary-panel{box-sizing:border-box;position:fixed;inset:0;margin:auto;color-scheme:dark;color:#edeff5;background:#191b20;border:1px solid #41464f;border-radius:16px;padding:20px;width:min(960px,94vw);height:min(760px,89vh);box-shadow:0 16px 80px #0008;font:14px/1.55 system-ui}
 .agy-summary-panel[open]{display:flex;flex-direction:column;gap:12px}
 .agy-summary-panel::backdrop{background:#0008}
@@ -26,6 +36,8 @@ const css = `
 export function summaryPanel(bridge, style) {
   style.textContent += css;
   const buttons = new Map();
+  const cards = new Map(), folded = new Map();
+  let notices = new Map();
   let dialog;
   function node(tag, parent, text) {
     const el = document.createElement(tag);
@@ -37,6 +49,42 @@ export function summaryPanel(bridge, style) {
     const button = node('button', parent, label);
     button.type = 'button'; button.dataset.action = action; button.onclick = click;
     return button;
+  }
+  function renderNotice(scope, button, rect) {
+    const notice = notices.get(scope);
+    let card = cards.get(scope);
+    if (card && (!notice || card.dataset.at !== String(notice.at))) {
+      card.remove(); cards.delete(scope); card = null;
+    }
+    if (!notice) return;
+    if (!card) {
+      card = document.createElement('section');
+      card.className = 'agy-request-notice';
+      card.dataset.scope = scope; card.dataset.at = String(notice.at);
+      const body = node('div', card); body.setAttribute('role', 'alert');
+      node('strong', body, notice.title);
+      node('p', body, notice.detail);
+      node('code', body, notice.code);
+      const time = new Date(notice.at).toTimeString().slice(0, 8);
+      node('small', body, ['Edit', time, notice.checkpoint != null && '检查点 ' + notice.checkpoint, notice.model].filter(Boolean).join(' · '));
+      const toggle = control(card, '', 'toggle-notice', () => {
+        if (folded.get(scope) === notice.at) folded.delete(scope);
+        else folded.set(scope, notice.at);
+        update();
+      });
+      function update() {
+        const hidden = folded.get(scope) === notice.at;
+        card.toggleAttribute('data-folded', hidden);
+        toggle.textContent = hidden ? '查看错误' : '收起';
+        toggle.setAttribute('aria-expanded', String(!hidden));
+        toggle.setAttribute('aria-label', hidden ? '查看错误 · ' + notice.title : '收起错误提示');
+      }
+      update();
+      cards.set(scope, card); document.body.append(card);
+    }
+    card.style.top = Math.min(parseFloat(button.style.top) + 36, Math.max(8, window.innerHeight * .54)) + 'px';
+    card.style.right = button.style.right;
+    card.style.width = Math.min(356, Math.max(0, (rect?.width || window.innerWidth) - 34)) + 'px';
   }
   function route() { return /^\/c\/([0-9a-f-]{36})/i.exec(location.pathname)?.[1]; }
   function live(scope, view) {
@@ -128,15 +176,18 @@ export function summaryPanel(bridge, style) {
   }
   function scan() {
     const targets = new Map();
+    const main = route();
+    let hasMainView = false;
     for (const view of document.querySelectorAll(views)) {
+      if (view.dataset.testid === 'conversation-view' || view.dataset.cascadeId === main) hasMainView = true;
       if (!view.dataset.cascadeId || !visible(view)) continue;
       targets.set(view.dataset.cascadeId, view);
     }
-    const main = route();
-    if (main && !targets.has(main) && !window.frameElement) targets.set(main, null);
+    if (main && !hasMainView && !window.frameElement) targets.set(main, null);
     for (const [id, button] of buttons) {
       if (targets.has(id)) continue;
       button.remove(); buttons.delete(id);
+      cards.get(id)?.remove(); cards.delete(id);
     }
     for (const [id, view] of targets) {
       let button = buttons.get(id);
@@ -149,11 +200,16 @@ export function summaryPanel(bridge, style) {
       const rect = view?.getBoundingClientRect();
       button.style.top = (rect?.height ? Math.max(8, rect.top + 8) : 56) + 'px';
       button.style.right = (rect?.width ? Math.max(12, window.innerWidth - rect.right + 18) : 20) + 'px';
+      renderNotice(id, button, rect);
     }
   }
   window.addEventListener('resize', scan);
-  return { scan, dispose() {
+  return { scan, setNotices(values) {
+    notices = new Map((values || []).map(item => [item.scope, item]));
+    for (const [id, at] of folded) if (notices.has(id) && notices.get(id).at !== at) folded.delete(id);
+  }, dispose() {
     window.removeEventListener('resize', scan); close();
     for (const button of buttons.values()) button.remove();
+    for (const card of cards.values()) card.remove();
   } };
 }

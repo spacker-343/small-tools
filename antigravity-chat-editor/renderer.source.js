@@ -154,7 +154,7 @@ export function findResponse(element, index) {
     frameId = requestAnimationFrame(() => {
       scheduled = false;
       if (!active) return;
-      if (viewIds().join() !== lastViews) void refresh();
+      if (collectViews().key !== lastViews) void refresh();
       scan();
     });
   });
@@ -170,21 +170,24 @@ export function findResponse(element, index) {
     }
   };
   document.addEventListener('click', blockUpdateClick, true);
-  function viewIds() {
+  function collectViews() {
     const scopes = new Set([...document.querySelectorAll('[data-testid="conversation-view"][data-cascade-id], [data-testid="side-question-tab-conversation"][data-cascade-id]')]
       .map(view => view.dataset.cascadeId));
     const route = /^\/c\/([0-9a-f-]{36})/i.exec(window.location.pathname);
     if (route) scopes.add(route[1]);
-    return [...scopes];
+    const noticeScopes = [...document.querySelectorAll('[data-testid="subagent-tab-conversation"][data-cascade-id]')]
+      .map(view => view.dataset.cascadeId);
+    return { scopes: [...scopes], noticeScopes, key: [...scopes].join() + '|' + noticeScopes.join() };
   }
   async function refresh() {
     const request = ++requestNumber;
     try {
-      const scopes = viewIds(); lastViews = scopes.join();
-      const result = await bridge.invoke({ action: 'list', scopes }); if (!active || request !== requestNumber) return;
+      const { scopes, noticeScopes, key } = collectViews(); lastViews = key;
+      const result = await bridge.invoke({ action: 'list', scopes, noticeScopes }); if (!active || request !== requestNumber) return;
       setUpdateLocked(typeof result.updateLocked === 'boolean' ? result.updateLocked : true);
       lastProgress = result.last;
-      if (document.querySelector('.agy-edit-dialog')) renderHistoryProgress(lastProgress);
+      summaries.setNotices(result.notices);
+      if (document.querySelector('.agy-edit-dialog')) { summaries.scan(); renderHistoryProgress(lastProgress); }
       else { rules = result.rules || []; scan(); }
     } catch { lastProgress = undefined; renderHistoryProgress(null); /* Saving reports connection errors inline. */ }
   }

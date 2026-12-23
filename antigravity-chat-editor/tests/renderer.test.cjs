@@ -10,6 +10,58 @@ const { flushSync } = require('react-dom');
 const { findResponse } = require('../renderer.js');
 const script = fs.readFileSync(path.join(__dirname, '../renderer.js'), 'utf8');
 
+test('shows a scoped rejection without hover, folds it, and clears it without disturbing the draft', async () => {
+  const main = '11111111-1111-4111-8111-111111111111', child = '22222222-2222-4222-8222-222222222222';
+  const dom = new JSDOM('<main data-testid="conversation-view" data-cascade-id="' + main +
+    '"></main><aside data-testid="subagent-tab-conversation" data-cascade-id="' + child + '"></aside>',
+    { url: 'https://127.0.0.1/c/' + main, pretendToBeVisual: true, runScripts: 'outside-only' });
+  const w = dom.window, doc = w.document;
+  const at = Date.now() - 5000;
+  const issue = { scope: child, at, title: '摘要模型拒绝了输入', detail: '服务未说明具体原因。本轮主请求未发送。',
+    model: 'gemini-4-neon-xhigh', code: 'PROMPT_BLOCKED / OTHER', checkpoint: 1407 };
+  let tick, calls = [], notices = [issue];
+  w.setInterval = fn => { tick = fn; return 1; };
+  w.agyChatEditor = { invoke: async data => {
+    calls.push(data);
+    return { rules: [], notices, last: { scope: main, state: 'forwarded', status: 200 } };
+  } };
+  const settle = () => new Promise(resolve => setTimeout(resolve, 0));
+  const refresh = async () => { tick(); await settle(); };
+  const card = () => doc.querySelector('.agy-request-notice');
+  try {
+    w.eval(script); await settle();
+    assert.ok(calls[0].noticeScopes.includes(child));
+    assert.equal(card().dataset.scope, child);
+    const alert = card().querySelector('[role=alert]');
+    for (const value of [issue.title, issue.detail, issue.model, issue.code, '1407']) assert.ok(alert.textContent.includes(value));
+    assert.equal(card().querySelector('button').getAttribute('aria-expanded'), 'true');
+    card().querySelector('button').click();
+    await refresh();
+    assert.equal(card().querySelector('button').textContent, '查看错误');
+    assert.equal(w.getComputedStyle(alert).display, 'none');
+    assert.equal(doc.querySelectorAll('.agy-request-notice').length, 1);
+    const dialog = doc.createElement('section'); dialog.className = 'agy-edit-dialog';
+    const draft = doc.createElement('textarea'); draft.value = 'draft'; dialog.append(draft); doc.body.append(dialog);
+    doc.querySelector('aside').hidden = true; await refresh(); assert.equal(card(), null);
+    doc.querySelector('aside').hidden = false; await refresh();
+    assert.equal(card().querySelector('button').textContent, '查看错误');
+    card().querySelector('button').click();
+    assert.equal(card().hasAttribute('data-folded'), false);
+    card().querySelector('button').click();
+    notices = [{ ...issue, at: at + 1000, title: '摘要生成被安全过滤中止' }];
+    await refresh();
+    assert.equal(card().hasAttribute('data-folded'), false);
+    assert.match(card().textContent, /安全过滤/);
+    notices = []; await refresh();
+    assert.equal(card(), null); assert.equal(draft.value, 'draft');
+    notices = [{ ...issue, scope: main }]; await refresh();
+    assert.equal(card().dataset.scope, main);
+    doc.querySelector('main').dataset.cascadeId = child; await refresh();
+    assert.equal(card(), null);
+    assert.ok(calls.every(call => call.action === 'list'));
+  } finally { w.dispatchEvent(new w.Event('pagehide')); w.close(); }
+});
+
 test('summary dialog targets the visible side question, keeps drafts on failure and saves silently', async () => {
   const main = '11111111-1111-4111-8111-111111111111', side = '22222222-2222-4222-8222-222222222222';
   const dom = new JSDOM('<div data-testid="conversation-view" data-cascade-id="' + main +
