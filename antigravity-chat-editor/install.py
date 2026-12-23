@@ -74,6 +74,16 @@ def repack(header, entries, changed):
     return struct.pack('<II', 4, len(pickle_data)) + pickle_data + output
 
 
+def launch_app(executable):
+    # Electron keeps logging after the launcher exits. Its stdio must not point
+    # to a short-lived terminal pipe; the application's file logger stays active.
+    subprocess.Popen(
+        [str(executable)], close_fds=True,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        creationflags=subprocess.DETACHED_PROCESS if os.name == 'nt' else 0,
+    )
+
+
 def running(executable):
     # Pass the path through the environment, never through PowerShell source.
     command = "@(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq $env:AGY_CHAT_EDITOR_TARGET }).Count"
@@ -90,6 +100,11 @@ def main():
     args = parser.parse_args()
     application = args.app.resolve()
     executable = application / 'Antigravity.exe'
+    native_only = (LOCAL / 'native-only').exists()
+    if native_only and args.action == 'launch':
+        print('原生直连启动，不安装或启用 Edit。切换模式前请完全退出已运行的实例。')
+        launch_app(executable)
+        return
     archive = application / 'resources/app.asar'
     data = archive.read_bytes()
     header, entries = unpack(data)
@@ -104,6 +119,8 @@ def main():
     app_version = json.loads(entries['package.json']).get('version')
     print(f'应用版本: {app_version} | Electron: {(application / "version").read_text().strip()}')
     print('补丁状态:', '已安装' if installed else '未安装')
+    if native_only:
+        print('启动设置: 原生直连，Edit 已暂停。已运行的实例需完全退出后重新启动。')
     print('会话目录:', Path.home() / '.gemini/antigravity/conversations')
     if args.action != 'uninstall':
         check_server((application / 'resources/bin/language_server.exe').read_bytes())
@@ -113,7 +130,7 @@ def main():
     if args.action == 'launch' and running(executable):
         if not installed:
             raise ValueError('更新覆盖了补丁。请先退出 Antigravity，再通过启动脚本自动恢复')
-        subprocess.Popen([str(executable)], close_fds=True)
+        launch_app(executable)
         return
     if os.name != 'nt' or running(executable):
         raise ValueError('请先从菜单完全退出 Antigravity，再运行安装或卸载脚本')
@@ -132,7 +149,7 @@ def main():
     if installed:
         print('补丁已经安装。源码改动在下次启动时加载。')
         if args.action == 'launch':
-            subprocess.Popen([str(executable)], close_fds=True)
+            launch_app(executable)
         return
     package = json.loads(entries['package.json'])
     if package.get('name') != 'antigravity':
@@ -164,7 +181,7 @@ def main():
     replace_archive(archive, patched)
     print('补丁安装完成。现在启动 Antigravity，AI 回复气泡旁将出现“编辑”。')
     if args.action == 'launch':
-        subprocess.Popen([str(executable)], close_fds=True)
+        launch_app(executable)
 
 
 def replace_archive(path, data):
